@@ -4,7 +4,8 @@ import {
   ACTIVE_STATUSES, Booking, Car, City, CommissionRule, Coupon, Customer, Driver, Pricing, Review, nextSequence,
 } from '../models/index.js';
 import {
-  AVG_HIGHWAY_KMPH, calculateFare, resolveCommission, roadKm, splitEarnings, travelMinutes,
+  AVG_HIGHWAY_KMPH, calculateFare, commissionLockFields, lockedCommission, resolveCommission, roadKm, splitEarnings,
+  travelMinutes,
 } from './fare.js';
 import { getSettings } from './settings.js';
 import { credit, debit } from './wallet.js';
@@ -29,6 +30,7 @@ const COMMISSION_INTERNAL_FIELDS = [
   'commission', 'commissionSource', 'commissionType', 'commissionPercent', 'commissionFlat',
   'commissionMin', 'commissionMax', 'commissionRule', 'commissionRuleName',
 ];
+const DRIVER_VISIBLE_COMMISSION = ['commissionType', 'commissionPercent', 'commissionFlat'];
 
 export function customerView(booking) {
   const view = booking.toObject();
@@ -48,8 +50,9 @@ export function driverView(booking, { offer = false } = {}) {
   const view = booking.toObject();
   INTERNAL_FIELDS.forEach((field) => delete view[field]);
   delete view.startOtp; // the driver must get this from the customer, it proves they are together
+  // The driver sees the rate they pay (percent or flat), not how it was chosen.
   COMMISSION_INTERNAL_FIELDS.forEach((field) => {
-    if (field !== 'commissionPercent') delete view[field];
+    if (!DRIVER_VISIBLE_COMMISSION.includes(field)) delete view[field];
   });
   delete view.couponCode;
   if (view.customer && typeof view.customer === 'object') {
@@ -286,43 +289,6 @@ const bookingContext = (booking, subtotal = booking.fareEstimate?.subtotal ?? 0)
   scheduledAt: booking.scheduledAt,
 });
 
-function lockedSpecFromBooking(booking) {
-  if (booking.commissionType === 'flat' && typeof booking.commissionFlat === 'number') {
-    return {
-      source: booking.commissionSource || 'default',
-      rateType: 'flat',
-      value: booking.commissionFlat,
-      ruleId: booking.commissionRule,
-      ruleName: booking.commissionRuleName,
-    };
-  }
-  if (typeof booking.commissionPercent === 'number') {
-    return {
-      source: booking.commissionSource || 'default',
-      rateType: 'percent',
-      value: booking.commissionPercent,
-      minCommission: booking.commissionMin || 0,
-      maxCommission: booking.commissionMax ?? null,
-      ruleId: booking.commissionRule,
-      ruleName: booking.commissionRuleName,
-    };
-  }
-  return null;
-}
-
-function commissionLockFields(spec) {
-  return {
-    commissionSource: spec.source,
-    commissionType: spec.rateType,
-    commissionPercent: spec.rateType === 'percent' ? spec.value : null,
-    commissionFlat: spec.rateType === 'flat' ? spec.value : null,
-    commissionMin: spec.minCommission || null,
-    commissionMax: spec.maxCommission ?? null,
-    commissionRule: spec.ruleId || null,
-    commissionRuleName: spec.ruleName || null,
-  };
-}
-
 /** The offer one driver sees, with the earning worked out at the rate that driver would actually pay. */
 function offerFor(booking, driver, settings, plan, rules) {
   const offer = driverView(booking, { offer: true });
@@ -492,7 +458,7 @@ export async function endTrip(driver, bookingId, { extraCharges = 0, lat, lng })
   const coupon = booking.coupon ? await Coupon.findById(booking.coupon) : null;
   const end = Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
   const { fare, endAt, km } = finalFare(booking, plan, settings, { extraCharges, end, coupon });
-  const spec = lockedSpecFromBooking(booking)
+  const spec = lockedCommission(booking)
     || resolveCommission({ settings, plan, driver, rules: await activeRules(), context: bookingContext(booking, fare.subtotal) });
   const { commission, driverEarning } = splitEarnings(fare, spec);
 

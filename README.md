@@ -53,7 +53,13 @@ All amounts are whole rupees.
 
 - **Fare:** `subtotal - discount + tax + tolls/parking`. Tax applies after the discount.
 - **Round trip** is out of town and back the same day. The day rate covers the plan's included hours and km (there and back); after that the per-km and extra-hour rates apply, plus the food allowance and, at night, the night charge. The estimate covers the drive time; the driver's schedule is blocked for the full included hours. Trips longer than 16 hours of driving must be booked as outstation.
-- **Commission** is a percentage of the subtotal. The driver earns `subtotal - commission + tolls/parking`, so the platform funds coupons. The rate is the driver's own rate if set (Admin > Drivers), otherwise the pricing plan's rate if set (Admin > Pricing), otherwise the default in Settings. It is fixed when the driver accepts, so a later change never alters a trip already taken. Admin > Commission lists every override and reports commission by type, city, driver and rate.
+- **Commission** is a percentage of the subtotal or a flat amount per trip, and never more than the subtotal. The driver earns `subtotal - commission + tolls/parking`, so the platform funds coupons. The first of these that applies sets the rate:
+  1. the driver's own rate (Admin > Drivers or Admin > Commission);
+  2. the highest-priority matching **commission rule**. A rule can match on city, booking type, car category, transmission, payment method, day or night, and a fare range, and a blank condition matches anything. When two rules have the same priority, the one with more conditions wins. A percentage rule can have a minimum and a maximum commission in rupees;
+  3. the pricing plan's rate (Admin > Pricing or Admin > Commission);
+  4. the platform default (Admin > Commission), which can also be a flat amount.
+
+  The rate, and the rule that set it, is fixed when the driver accepts, so a later change never alters a trip already taken. Rules use the estimated fare and the scheduled start time. Admin > Commission has the rules, the overrides, a simulator that shows which rate a trip would get, and a report by tier, type, city, driver and rate. Drivers see the rate they pay but not the rule behind it. Customers see neither.
 - **Cash trip:** the driver keeps the cash and the wallet is debited the difference, so a driver wallet can go negative. Below the dues limit in Settings the driver cannot go online.
 - **Cash collection:** a driver clears dues online (`/driver/wallet/pay-dues`) or at the office. Admin > Cash collection lists who owes, and "Record payment" (cash, UPI or bank transfer) credits the wallet once and issues a receipt number (`RC…`). It cannot exceed what the driver owes, and UPI and bank transfers need a reference.
 - **Wallet and online trips:** the driver wallet is credited the earning. A wallet trip the balance cannot cover falls back to cash.

@@ -17,13 +17,13 @@ const models = await import('../src/models/index.js');
 const { runScheduledTick } = await import('../src/services/bookings.js');
 const { initRealtime, closeRealtime } = await import('../src/services/realtime.js');
 const {
-  calculateFare, commissionPercentFor, isNight, roadKm, splitEarnings,
+  calculateFare, commissionLockFields, isNight, lockedCommission, resolveCommission, roadKm, splitEarnings,
 } = await import('../src/services/fare.js');
 const { registry } = await import('../src/core/api.js');
 const { buildOpenApi } = await import('../src/core/openapi.js');
 
 const {
-  Admin, Booking, CashCollection, City, Coupon, Customer, Driver, PaymentOrder, Pricing, Setting, Transaction,
+  Admin, Booking, CashCollection, City, CommissionRule, Coupon, Customer, Driver, PaymentOrder, Pricing, Setting, Transaction,
 } = models;
 
 let server;
@@ -163,7 +163,7 @@ describe('fare engine', () => {
     const coupon = { discountType: 'flat', value: 100, maxDiscount: 0 };
     const fare = calculateFare({ type: 'hourly', plan, settings, minutes: 120, startAt: noon, coupon, extraCharges: 40 });
     assert.deepEqual([fare.subtotal, fare.discount, fare.tax, fare.total], [300, 100, 10, 250]);
-    assert.deepEqual(splitEarnings(fare, settings), { commission: 60, driverEarning: 280 });
+    assert.deepEqual(splitEarnings(fare, resolveCommission({ settings })), { commission: 60, driverEarning: 280 });
   });
 
   test('round trip: day rate, then extra km and extra time, with food and a night charge', () => {
@@ -175,13 +175,71 @@ describe('fare engine', () => {
     assert.deepEqual([late.extraDistance, late.extraTime, late.nightCharge], [250, 125, 150]);
   });
 
-  test('commission rate: driver over plan over platform default', () => {
-    assert.equal(commissionPercentFor({ settings, plan: {}, driver: {} }), 20);
-    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: null }, driver: { commissionPercent: null } }), 20);
-    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: 12 }, driver: { commissionPercent: null } }), 12);
-    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: 12 }, driver: { commissionPercent: 0 } }), 0);
+  test('commission rate: driver over rule over plan over platform default', () => {
+    const rate = (args) => {
+      const spec = resolveCommission({ settings, ...args });
+      return [spec.source, spec.rateType, spec.value];
+    };
+    assert.deepEqual(rate({}), ['default', 'percent', 20]);
+    assert.deepEqual(rate({ settings: { ...settings, commissionType: 'flat', commissionFlat: 75 } }), ['default', 'flat', 75]);
+    assert.deepEqual(rate({ plan: { commissionPercent: null }, driver: { commissionPercent: null } }), ['default', 'percent', 20]);
+    assert.deepEqual(rate({ plan: { commissionPercent: 12 } }), ['plan', 'percent', 12]);
+    assert.deepEqual(rate({ plan: { commissionType: 'flat', commissionFlat: 90 } }), ['plan', 'flat', 90]);
+    const rules = [{ _id: 'r1', name: 'Everything', rateType: 'percent', value: 18 }];
+    assert.deepEqual(rate({ plan: { commissionPercent: 12 }, rules }), ['rule', 'percent', 18]);
+    assert.deepEqual(rate({ plan: { commissionPercent: 12 }, rules, driver: { commissionPercent: 0 } }), ['driver', 'percent', 0]);
+    assert.deepEqual(rate({ rules, driver: { commissionType: 'flat', commissionFlat: 40 } }), ['driver', 'flat', 40]);
+  });
+
+  test('rules match on every condition, then the highest priority wins, then the most specific', () => {
+    const here = 'a'.repeat(24);
+    const trip = { city: here, bookingType: 'hourly', carCategory: 'suv', transmission: 'automatic', paymentMethod: 'cash', subtotal: 800 };
+    const pick = (rules, context = trip) => resolveCommission({ settings, rules, context }).ruleName ?? null;
+    const rule = (name, extra) => ({ _id: name, name, rateType: 'percent', value: 10, isActive: true, ...extra });
+
+    assert.equal(pick([rule('SUV', { carCategory: 'suv' })]), 'SUV');
+    assert.equal(pick([rule('Sedan', { carCategory: 'sedan' })]), null);
+    assert.equal(pick([rule('This city', { city: here })]), 'This city');
+    assert.equal(pick([rule('Other city', { city: 'b'.repeat(24) })]), null);
+    assert.equal(pick([rule('Hourly', { bookingType: 'hourly' })]), 'Hourly');
+    assert.equal(pick([rule('Outstation', { bookingType: 'outstation' })]), null);
+    assert.equal(pick([rule('Manual', { transmission: 'manual' })]), null);
+    assert.equal(pick([rule('Online', { paymentMethod: 'online' })]), null);
+    assert.equal(pick([rule('Paused', { isActive: false })]), null);
+    // Fare slabs include both ends.
+    assert.equal(pick([rule('Slab', { minFare: 800, maxFare: 800 })]), 'Slab');
+    assert.equal(pick([rule('Above', { minFare: 801 })]), null);
+    assert.equal(pick([rule('Below', { maxFare: 799 })]), null);
+    // Night is the trip's start in the platform timezone, unless the caller says.
+    const night = rule('Night', { timeWindow: 'night' });
+    const day = rule('Day', { timeWindow: 'day' });
+    assert.equal(pick([night, day], { ...trip, scheduledAt: new Date('2026-01-10T17:00:00Z') }), 'Night'); // 22:30 IST
+    assert.equal(pick([night, day], { ...trip, scheduledAt: noon }), 'Day');
+    assert.equal(pick([night, day], { ...trip, isNight: true }), 'Night');
+    // Priority first; on a tie, the rule with more conditions.
+    assert.equal(pick([rule('Low', { priority: 1, carCategory: 'suv', city: here }), rule('High', { priority: 5 })]), 'High');
+    assert.equal(pick([rule('Broad', { priority: 5 }), rule('Narrow', { priority: 5, carCategory: 'suv', city: here })]), 'Narrow');
+  });
+
+  test('flat, minimum and maximum commission, never more than the fare', () => {
     const fare = { subtotal: 1000, extraCharges: 50 };
-    assert.deepEqual(splitEarnings(fare, { commissionPercent: 15 }), { commission: 150, driverEarning: 900 });
+    const split = (spec) => splitEarnings(fare, spec);
+    assert.deepEqual(split({ rateType: 'percent', value: 15 }), { commission: 150, driverEarning: 900 });
+    assert.deepEqual(split({ rateType: 'flat', value: 120 }), { commission: 120, driverEarning: 930 });
+    assert.deepEqual(split({ rateType: 'percent', value: 2, minCommission: 50 }), { commission: 50, driverEarning: 1000 });
+    assert.deepEqual(split({ rateType: 'percent', value: 40, maxCommission: 300 }), { commission: 300, driverEarning: 750 });
+    assert.deepEqual(split({ rateType: 'flat', value: 5000 }), { commission: 1000, driverEarning: 50 });
+    assert.deepEqual(split({ rateType: 'percent', value: 15, minCommission: 2000 }), { commission: 1000, driverEarning: 50 });
+  });
+
+  test('a locked rate reads back exactly as it was resolved', () => {
+    const percentSpec = { source: 'rule', rateType: 'percent', value: 12.5, minCommission: 40, maxCommission: 300, ruleId: 'r1', ruleName: 'Slab' };
+    assert.deepEqual(lockedCommission(commissionLockFields(percentSpec)), percentSpec);
+    const flatSpec = { source: 'driver', rateType: 'flat', value: 60 };
+    const fields = commissionLockFields(flatSpec);
+    assert.deepEqual([fields.commissionType, fields.commissionFlat, fields.commissionPercent], ['flat', 60, null]);
+    assert.deepEqual(lockedCommission(fields), { ...flatSpec, ruleId: null, ruleName: null });
+    assert.equal(lockedCommission({}), null);
   });
 
   test('a coupon can never push the fare below zero', () => {
@@ -801,6 +859,118 @@ describe('commission', () => {
     assert.equal(reopened.commissionPercent, undefined);
     assert.equal(reopened.commission, Math.round(reopened.fareEstimate.subtotal * 0.2));
     await call('POST', `/customer/bookings/${booking._id}/cancel`, { token: customer.token, body: { reason: 'test over' } });
+  });
+
+  test('a matching rule beats the plan rate, is fixed when the driver accepts and is reported by tier', async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const plan = await hourlyPlan();
+    await Pricing.updateOne({ _id: plan._id }, { commissionPercent: 10 });
+    try {
+      const rule = expectOk(await call('POST', '/admin/commission/rules', {
+        token: finance,
+        body: { name: 'Hatchback hourly', city: cityId, bookingType: 'hourly', carCategory: 'hatchback', rateType: 'flat', value: 50 },
+      }), 201);
+      expectOk(await call('POST', '/admin/commission/rules', {
+        token: finance,
+        body: { name: 'SUV surge', carCategory: 'suv', rateType: 'percent', value: 40, priority: 500 },
+      }), 201);
+
+      const driver = await newDriver();
+      // A pickup of its own, so this booking is the nearest open one in the driver's list.
+      const SPOT = { address: 'Bhawarkua, Indore', lat: 22.6926, lng: 75.8675 };
+      expectOk(await call('POST', '/driver/location', { token: driver.token, body: { lat: SPOT.lat, lng: SPOT.lng } }));
+      const customer = await newCustomer();
+      const booking = await book(customer, { pickup: SPOT });
+      assert.equal(booking.commissionSource, undefined, 'customers never see how the rate was chosen');
+      assert.equal((await Booking.findById(booking._id)).commission, 50);
+      const offers = expectOk(await call('GET', '/driver/bookings/available', { token: driver.token }));
+      assert.equal(offers.find((item) => item._id === booking._id).driverEarning, booking.fareEstimate.subtotal - 50);
+
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/accept`, { token: driver.token }));
+      const locked = await Booking.findById(booking._id);
+      assert.deepEqual(
+        [locked.commissionSource, locked.commissionType, locked.commissionFlat, locked.commissionRuleName, String(locked.commissionRule)],
+        ['rule', 'flat', 50, 'Hatchback hourly', rule._id],
+      );
+      // Changing or pausing the rule after the driver accepted does not touch this trip.
+      expectOk(await call('PATCH', `/admin/commission/rules/${rule._id}`, { token: finance, body: { value: 999, isActive: false } }));
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/arrived`, { token: driver.token }));
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/start`, { token: driver.token, body: { otp: booking.startOtp } }));
+      await Booking.updateOne({ _id: booking._id }, { startedAt: new Date(Date.now() - 3 * 3600000) });
+      const done = expectOk(await call('POST', `/driver/bookings/${booking._id}/end`, { token: driver.token, body: {} }));
+      assert.deepEqual([done.fareFinal.subtotal, done.commissionType, done.commissionFlat, done.driverEarning], [400, 'flat', 50, 350]);
+      assert.equal(done.commissionRuleName, undefined, 'drivers see the rate, not the rule behind it');
+      assert.equal(await walletOf(Driver, driver.id), -70, 'holds 420 cash, earned 350');
+
+      const report = expectOk(await call('GET', '/admin/reports/commission', { token: finance }));
+      assert.ok(report.bySource.some((row) => row.source === 'rule' && row.trips >= 1));
+      assert.ok(report.byRate.some((row) => row.rateType === 'flat' && row.flat === 50));
+    } finally {
+      await CommissionRule.deleteMany({});
+      await Pricing.updateOne({ _id: plan._id }, { commissionPercent: null });
+    }
+  });
+
+  test('rules: validation, permissions, priority, fare slabs and caps, checked in the simulator', async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const createRule = (body, token = finance) => call('POST', '/admin/commission/rules', { token, body });
+    const preview = async (body) => expectOk(await call('POST', '/admin/commission/preview', { token: finance, body: { cityId, ...body } }));
+    try {
+      assert.equal((await createRule({ name: 'Too much', rateType: 'percent', value: 150 })).status, 400);
+      assert.equal((await createRule({ name: 'Bad slab', value: 10, minFare: 500, maxFare: 100 })).status, 400);
+      assert.equal((await createRule({ name: 'Bad caps', value: 10, minCommission: 200, maxCommission: 100 })).status, 400);
+      assert.equal((await createRule({ name: 'No such city', value: 10, city: '0'.repeat(24) })).status, 400);
+      assert.equal((await createRule({ name: 'Not finance', value: 10 }, await adminLogin('ops@test.dev'))).status, 403);
+
+      const big = expectOk(await createRule({ name: 'Big fares, capped', minFare: 1000, value: 30, maxCommission: 200 }), 201);
+      expectOk(await createRule({ name: 'Cash at night', paymentMethod: 'cash', timeWindow: 'night', rateType: 'flat', value: 75, priority: 300 }), 201);
+      const floor = expectOk(await createRule({ name: 'Floor', value: 5, minCommission: 40, priority: 10 }), 201);
+
+      let result = await preview({ subtotal: 2000, paymentMethod: 'online' });
+      assert.deepEqual([result.spec.ruleName, result.commission, result.driverEarning], ['Big fares, capped', 200, 1800]);
+      result = await preview({ subtotal: 2000, paymentMethod: 'cash', isNight: true, extraCharges: 100 });
+      assert.deepEqual([result.spec.ruleName, result.commission, result.driverEarning], ['Cash at night', 75, 2025]);
+      result = await preview({ subtotal: 500, paymentMethod: 'online' });
+      assert.deepEqual([result.spec.ruleName, result.commission, result.effectivePercent], ['Floor', 40, 8]);
+
+      // Pausing a rule leaves its other settings as they were.
+      expectOk(await call('PATCH', `/admin/commission/rules/${floor._id}`, { token: finance, body: { isActive: false } }));
+      const paused = await CommissionRule.findById(floor._id);
+      assert.deepEqual([paused.isActive, paused.minCommission, paused.priority], [false, 40, 10]);
+      result = await preview({ subtotal: 500, paymentMethod: 'online' });
+      assert.deepEqual([result.spec.source, result.commission], ['default', 100]);
+
+      // A driver's own flat rate beats every rule.
+      const driver = await newDriver({ online: false });
+      expectOk(await call('PATCH', `/admin/drivers/${driver.id}/commission`, { token: finance, body: { commissionType: 'flat', commissionFlat: 40 } }));
+      result = await preview({ subtotal: 2000, paymentMethod: 'online', driverId: driver.id });
+      assert.deepEqual([result.spec.source, result.commission], ['driver', 40]);
+
+      const config = expectOk(await call('GET', '/admin/commission', { token: finance }));
+      assert.equal(config.rules.length, 3);
+      assert.ok(config.drivers.some((item) => item._id === driver.id && item.commissionFlat === 40));
+      expectOk(await call('DELETE', `/admin/commission/rules/${big._id}`, { token: finance }));
+      assert.equal((await call('DELETE', `/admin/commission/rules/${big._id}`, { token: finance })).status, 404);
+      assert.equal(await CommissionRule.countDocuments(), 2);
+    } finally {
+      await CommissionRule.deleteMany({});
+    }
+  });
+
+  test('the platform default can be a flat amount per trip', async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const setDefault = (body) => call('PUT', '/admin/commission/default', { token: finance, body });
+    try {
+      assert.equal((await setDefault({ commissionType: 'flat' })).status, 400);
+      expectOk(await setDefault({ commissionType: 'flat', commissionFlat: 60 }));
+      const config = expectOk(await call('GET', '/admin/commission', { token: finance }));
+      assert.deepEqual([config.defaultType, config.defaultFlat, config.defaultPercent], ['flat', 60, 20]);
+      const done = await finishedTrip(await newCustomer(), await newDriver());
+      assert.deepEqual([done.commissionType, done.commissionFlat, done.driverEarning], ['flat', 60, 340]);
+    } finally {
+      expectOk(await setDefault({ commissionType: 'percent', commissionPercent: 20 }));
+    }
+    assert.equal((await Setting.findOne({ key: 'global' })).commissionType, 'percent');
   });
 });
 

@@ -153,23 +153,51 @@ export function resolveCommission({ settings, plan, driver, rules = [], context 
   return overrideSpec('default', settings) || { source: 'default', rateType: 'percent', value: settings?.commissionPercent ?? 20 };
 }
 
-/** Commission rate for a trip: the driver's own rate wins, then the pricing plan's, then the platform default. */
-export function commissionPercentFor({ settings, plan, driver }) {
-  if (isRate(driver?.commissionPercent)) return driver.commissionPercent;
-  if (isRate(plan?.commissionPercent)) return plan.commissionPercent;
-  return settings.commissionPercent;
+/** Booking fields that fix a resolved spec on the trip, so later rate or rule changes never alter it. */
+export function commissionLockFields(spec) {
+  return {
+    commissionSource: spec.source,
+    commissionType: spec.rateType,
+    commissionPercent: spec.rateType === 'percent' ? spec.value : null,
+    commissionFlat: spec.rateType === 'flat' ? spec.value : null,
+    commissionMin: spec.minCommission || null,
+    commissionMax: spec.maxCommission ?? null,
+    commissionRule: spec.ruleId || null,
+    commissionRuleName: spec.ruleName || null,
+  };
 }
 
-/** The platform funds coupons and keeps tax; the driver is paid on the pre-discount fare plus pass-through extras. */
+/** The spec a booking was locked to on accept, or null when nothing has been fixed yet. */
+export function lockedCommission(booking) {
+  const shared = { source: booking.commissionSource || 'default', ruleId: booking.commissionRule, ruleName: booking.commissionRuleName };
+  if (booking.commissionType === 'flat' && isRate(booking.commissionFlat)) {
+    return { ...shared, rateType: 'flat', value: booking.commissionFlat };
+  }
+  if (isRate(booking.commissionPercent)) {
+    return {
+      ...shared,
+      rateType: 'percent',
+      value: booking.commissionPercent,
+      minCommission: booking.commissionMin || 0,
+      maxCommission: booking.commissionMax ?? null,
+    };
+  }
+  return null;
+}
+
+/**
+ * The platform funds coupons and keeps tax; the driver is paid on the pre-discount fare plus pass-through extras.
+ * `spec` comes from resolveCommission() or lockedCommission(). The commission never exceeds the fare before tax.
+ */
 export function splitEarnings(fare, spec) {
   let commission;
-  if (spec?.rateType === 'flat') {
+  if (spec.rateType === 'flat') {
     commission = Math.round(spec.value || 0);
   } else {
-    const pct = spec?.rateType === 'percent' ? spec.value : spec?.commissionPercent ?? 0;
+    const pct = spec.value ?? 0;
     commission = Math.round((fare.subtotal * pct) / 100);
-    if (isRate(spec?.minCommission) && spec.minCommission > 0) commission = Math.max(commission, Math.round(spec.minCommission));
-    if (isRate(spec?.maxCommission) && spec.maxCommission >= 0) commission = Math.min(commission, Math.round(spec.maxCommission));
+    if (isRate(spec.minCommission) && spec.minCommission > 0) commission = Math.max(commission, Math.round(spec.minCommission));
+    if (isRate(spec.maxCommission) && spec.maxCommission >= 0) commission = Math.min(commission, Math.round(spec.maxCommission));
   }
   commission = Math.min(fare.subtotal, Math.max(0, commission));
   return { commission, driverEarning: fare.subtotal - commission + fare.extraCharges };

@@ -5,7 +5,7 @@ Generated from the route code by `npm run docs`. Do not edit by hand.
 - Base URL (local): `http://localhost:5100/api/v1`
 - Interactive docs: `http://localhost:5100/api/docs`
 - Postman: import `docs/postman_collection.json`
-- Total endpoints: **154**
+- Total endpoints: **161**
 
 ## Conventions
 
@@ -253,7 +253,7 @@ Connect to the server root with `auth: { token: accessToken }`.
 | Method | Path | Access | What it does | Input (* required) |
 |---|---|---|---|---|
 | GET | `/admin/settings` | admin (`settings`) | Platform settings |  |
-| PUT | `/admin/settings` | admin (`settings`) | Update platform settings | `commissionPercent`: integer<br>`taxPercent`: integer<br>`searchRadiusKm`: integer<br>`maxDriversPerDispatch`: integer<br>`searchTimeoutSeconds`: integer<br>`dispatchLeadMinutes`: integer<br>`minScheduleLeadMinutes`: integer<br>`freeCancelMinutes`: integer<br>`cancellationFee`: integer<br>`cancellationDriverSharePercent`: integer<br>`nightStartHour`: integer<br>`nightEndHour`: integer<br>`driverMinWalletBalance`: integer<br>`minPayoutAmount`: integer<br>`referralRewardReferrer`: integer<br>`referralRewardReferee`: integer<br>`supportPhone`: string<br>`supportEmail`: string<br>`sosPhone`: string |
+| PUT | `/admin/settings` | admin (`settings`) | Update platform settings | `commissionType`: percent \| flat<br>`commissionPercent`: number<br>`commissionFlat`: integer<br>`taxPercent`: number<br>`searchRadiusKm`: integer<br>`maxDriversPerDispatch`: integer<br>`searchTimeoutSeconds`: integer<br>`dispatchLeadMinutes`: integer<br>`minScheduleLeadMinutes`: integer<br>`freeCancelMinutes`: integer<br>`cancellationFee`: integer<br>`cancellationDriverSharePercent`: integer<br>`nightStartHour`: integer<br>`nightEndHour`: integer<br>`driverMinWalletBalance`: integer<br>`minPayoutAmount`: integer<br>`referralRewardReferrer`: integer<br>`referralRewardReferee`: integer<br>`supportPhone`: string<br>`supportEmail`: string<br>`sosPhone`: string |
 
 ### Admin: Team
 
@@ -286,7 +286,7 @@ Connect to the server root with `auth: { token: accessToken }`.
 | PATCH | `/admin/drivers/{id}/documents/{documentId}` | admin (`drivers`) | Approve or reject one KYC document | `status`*: approved \| rejected<br>`rejectionReason`: string |
 | POST | `/admin/drivers/{id}/kyc` | admin (`drivers`) | Final KYC decision | `decision`*: approved \| rejected<br>`reason`: string |
 | POST | `/admin/drivers/{id}/bank` | admin (`drivers`) | Approve or reject the payout bank details | `decision`*: approved \| rejected<br>`reason`: string |
-| PATCH | `/admin/drivers/{id}/commission` | admin (`finance`) | Set or clear a custom commission rate for one driver | `commissionPercent`*: any |
+| PATCH | `/admin/drivers/{id}/commission` | admin (`finance`) | Set or clear a custom commission rate for one driver | `commissionType`: any<br>`commissionPercent`: any<br>`commissionFlat`: any |
 | POST | `/admin/drivers/{id}/wallet` | admin (`finance`) | Credit or debit a driver wallet | `direction`*: credit \| debit<br>`amount`*: integer<br>`note`*: string |
 
 ### Admin: Bookings
@@ -331,8 +331,8 @@ Connect to the server root with `auth: { token: accessToken }`.
 | POST | `/admin/cities` | admin (`pricing`) | Create city | `name`*: string<br>`state`*: string<br>`lat`: number<br>`lng`: number<br>`isActive`: boolean |
 | PATCH | `/admin/cities/{id}` | admin (`pricing`) | Update city | `name`*: string<br>`state`*: string<br>`lat`: number<br>`lng`: number<br>`isActive`: boolean |
 | GET | `/admin/pricing` | admin (`pricing`) | List pricing plans | `?page` `?limit` |
-| POST | `/admin/pricing` | admin (`pricing`) | Create pricing plan | `city`*: string<br>`bookingType`*: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionPercent`: any<br>`isActive`: boolean |
-| PATCH | `/admin/pricing/{id}` | admin (`pricing`) | Update pricing plan | `city`: string<br>`bookingType`: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionPercent`: any<br>`isActive`: boolean |
+| POST | `/admin/pricing` | admin (`pricing`) | Create pricing plan | `city`*: string<br>`bookingType`*: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionType`: any<br>`commissionPercent`: any<br>`commissionFlat`: any<br>`isActive`: boolean |
+| PATCH | `/admin/pricing/{id}` | admin (`pricing`) | Update pricing plan | `city`: string<br>`bookingType`: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionType`: any<br>`commissionPercent`: any<br>`commissionFlat`: any<br>`isActive`: boolean |
 | DELETE | `/admin/pricing/{id}` | admin (`pricing`) | Delete pricing plan |  |
 | GET | `/admin/coupons` | admin (`coupons`) | List coupons | `?page` `?limit` |
 | POST | `/admin/coupons` | admin (`coupons`) | Create coupon | `code`*: string<br>`description`: string<br>`discountType`*: flat \| percent<br>`value`*: integer<br>`maxDiscount`: integer<br>`minFare`: integer<br>`validFrom`*: any<br>`validTo`*: any<br>`usageLimit`: integer<br>`perUserLimit`: integer<br>`isActive`: boolean |
@@ -368,5 +368,12 @@ Connect to the server root with `auth: { token: accessToken }`.
 
 | Method | Path | Access | What it does | Input (* required) |
 |---|---|---|---|---|
-| GET | `/admin/commission` | admin (`finance`) | Commission rates: the platform default and every plan and driver override |  |
+| GET | `/admin/commission` | admin (`finance`) | Commission configuration: default rate, dynamic rules, plan and driver overrides |  |
+| PUT | `/admin/commission/default` | admin (`finance`) | Update the platform default commission rate or type | `commissionType`: percent \| flat<br>`commissionPercent`: number<br>`commissionFlat`: integer |
+| PATCH | `/admin/commission/plans/{id}` | admin (`finance`) | Set or clear a custom commission rate for a pricing plan | `commissionType`: any<br>`commissionPercent`: any<br>`commissionFlat`: any |
+| GET | `/admin/commission/drivers` | admin (`finance`) | Search drivers to assign a custom commission rate | `?page` `?limit` `?search` |
+| POST | `/admin/commission/rules` | admin (`finance`) | Create a dynamic commission rule | `name`*: string<br>`isActive`: boolean<br>`priority`: integer<br>`city`: any<br>`bookingType`: any<br>`carCategory`: any<br>`transmission`: any<br>`paymentMethod`: any<br>`timeWindow`: any \| day \| night<br>`minFare`: integer<br>`maxFare`: any<br>`rateType`: percent \| flat<br>`value`*: number<br>`minCommission`: integer<br>`maxCommission`: any<br>`note`: string |
+| PATCH | `/admin/commission/rules/{id}` | admin (`finance`) | Update or toggle a dynamic commission rule | `name`: string<br>`isActive`: boolean<br>`priority`: integer<br>`city`: any<br>`bookingType`: any<br>`carCategory`: any<br>`transmission`: any<br>`paymentMethod`: any<br>`timeWindow`: any \| day \| night<br>`minFare`: integer<br>`maxFare`: any<br>`rateType`: percent \| flat<br>`value`: number<br>`minCommission`: integer<br>`maxCommission`: any<br>`note`: string |
+| DELETE | `/admin/commission/rules/{id}` | admin (`finance`) | Delete a dynamic commission rule |  |
+| POST | `/admin/commission/preview` | admin (`finance`) | Simulate which commission rule applies and calculate earnings | `cityId`: string<br>`bookingType`: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`carCategory`: hatchback \| sedan \| suv \| luxury<br>`transmission`: manual \| automatic<br>`paymentMethod`: cash \| wallet \| online<br>`subtotal`: integer<br>`extraCharges`: integer<br>`isNight`: boolean<br>`driverId`: string |
 | GET | `/admin/reports/commission` | admin (`finance`) | Commission earned on completed trips, by booking type, city, driver and rate | `?from` `?to` |

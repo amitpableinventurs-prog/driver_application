@@ -15,11 +15,12 @@ import { connectDb } from '../src/config/db.js';
 import { env } from '../src/config/env.js';
 import { privatePathFor } from '../src/core/upload.js';
 import {
-  Address, Admin, AuditLog, Banner, Booking, Broadcast, Car, CashCollection, City, Counter, Coupon, Customer, Driver, Notification,
+  Address, Admin, AuditLog, Banner, Booking, Broadcast, Car, CashCollection, City, CommissionRule, Counter, Coupon, Customer, Driver,
+  Notification,
   PaymentOrder, Payout, Pricing, Review, SosAlert, Ticket, Transaction, nextSequence,
 } from '../src/models/index.js';
 import {
-  AVG_HIGHWAY_KMPH, calculateFare, roadKm, splitEarnings, travelMinutes,
+  AVG_HIGHWAY_KMPH, calculateFare, commissionLockFields, resolveCommission, roadKm, splitEarnings, travelMinutes,
 } from '../src/services/fare.js';
 import { getSettings } from '../src/services/settings.js';
 
@@ -131,6 +132,12 @@ const COUPONS = [
   { code: 'TESTOFF', description: 'Internal test coupon (inactive)', discountType: 'percent', value: 50, maxDiscount: 200, perUserLimit: 1, from: -5, to: 30, isActive: false },
 ];
 
+/** Sample rules for Admin > Commission. Trips that match neither use the plan rate or the default. */
+const COMMISSION_RULES = [
+  { name: 'Luxury cars', carCategory: 'luxury', rateType: 'percent', value: 25, priority: 200, note: 'Premium cars need senior drivers' },
+  { name: 'Outstation, capped', bookingType: 'outstation', rateType: 'percent', value: 15, maxCommission: 600, priority: 150, note: 'Keeps long trips attractive to drivers' },
+];
+
 const CUSTOMER_COMMENTS = {
   5: ['Very polite and punctual driver.', 'Smooth driving, reached on time.', 'Excellent service, will book again.', 'Driver knew all the routes. Great trip.', 'Safe driving with my family on board.', ''],
   4: ['Good trip overall.', 'Driver was good, arrived a little late.', 'Nice experience.', ''],
@@ -184,6 +191,21 @@ for (const { from, to, ...coupon } of COUPONS) {
 }
 const coupons = await Coupon.find({ code: { $in: ['SAVE20', 'FLAT100', 'OUTSTATION10'] } });
 const couponUse = new Map(); // `${couponId}:${customerId}` and couponId -> count
+
+for (const rule of COMMISSION_RULES) {
+  await CommissionRule.updateOne({ name: rule.name }, { $setOnInsert: rule }, { upsert: true, setDefaultsOnInsert: true });
+}
+const commissionRules = await CommissionRule.find({ isActive: true }).lean();
+
+/** The rate createBooking() and acceptBooking() would pick: demo drivers have no rate of their own. */
+const commissionFor = ({ city, type, car, paymentMethod, subtotal, startAt, plan }) => resolveCommission({
+  settings,
+  plan,
+  rules: commissionRules,
+  context: {
+    city, bookingType: type, carCategory: car.category, transmission: car.transmission, paymentMethod, subtotal, scheduledAt: new Date(startAt),
+  },
+});
 
 /* ------------------------------ collections built in memory ------------------------------ */
 
@@ -377,6 +399,7 @@ function draftBooking({ customer, type, createdAt, scheduledAt, pickup, drop, ho
   const fareArgs = { type, plan, settings, minutes, km, days: type === 'monthly' ? 30 : days || 1, hoursPerDay: hoursPerDay || 0, startAt: new Date(startAt) };
   const coupon = withCoupon ? chooseCoupon(customer, calculateFare(fareArgs).subtotal, type, createdAt) : null;
   const fare = calculateFare({ ...fareArgs, coupon });
+  const commission = commissionFor({ city: city._id, type, car, paymentMethod, subtotal: fare.subtotal, startAt, plan });
   const dispatchAt = instant ? createdAt : startAt - settings.dispatchLeadMinutes * MIN;
   const firstStatus = dispatchAt <= createdAt ? 'searching' : 'pending';
   const booking = {
@@ -389,9 +412,9 @@ function draftBooking({ customer, type, createdAt, scheduledAt, pickup, drop, ho
     dispatchAt: new Date(dispatchAt),
     searchExpiresAt: new Date(instant ? createdAt + settings.searchTimeoutSeconds * 1000 : Math.max(createdAt + settings.searchTimeoutSeconds * 1000, startAt)),
     notifiedDrivers: [], rejectedBy: [], startOtp: String(int(1000, 9999)),
-    fareEstimate: fare, ...splitEarnings(fare, settings), coupon: coupon?._id, couponCode: coupon?.code,
+    fareEstimate: fare, ...splitEarnings(fare, commission), coupon: coupon?._id, couponCode: coupon?.code,
     paymentMethod, paymentStatus: 'unpaid', createdAt: new Date(createdAt), updatedAt: new Date(createdAt),
-    ref: { customer, plan, coupon, km, pickup },
+    ref: { customer, plan, coupon, km, pickup, commission },
   };
   if (firstStatus === 'pending' && dispatchAt <= NOW) history(booking, 'searching', dispatchAt, 'system');
   out.bookings.push(booking);
@@ -418,7 +441,7 @@ function assign(booking, driver, at, by = 'driver') {
   booking.driver = driver._id;
   booking.ref.driver = driver;
   booking.acceptedAt = new Date(at);
-  booking.commissionPercent = settings.commissionPercent;
+  Object.assign(booking, commissionLockFields(booking.ref.commission));
   booking.notifiedDrivers = [driver._id];
   booking.status = 'accepted';
   history(booking, 'accepted', at, by);
@@ -611,7 +634,7 @@ function historicBooking(createdAt) {
   });
   Object.assign(booking, {
     status: 'completed', arrivedAt: new Date(arrivedAt), startedAt: new Date(startedAt), endedAt: new Date(endedAt),
-    fareFinal: fare, ...splitEarnings(fare, settings), updatedAt: new Date(endedAt),
+    fareFinal: fare, ...splitEarnings(fare, booking.ref.commission), updatedAt: new Date(endedAt),
   });
   history(booking, 'arrived', arrivedAt, 'driver');
   history(booking, 'in_progress', startedAt, 'driver');
