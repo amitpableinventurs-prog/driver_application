@@ -197,9 +197,18 @@ export function BookingDetail({ me }) {
             <FareLines fare={booking.fareFinal?.total !== undefined ? booking.fareFinal : booking.fareEstimate} />
             <hr className="divider" />
             <dl className="fare">
-              <div><dt>Commission{(booking.commissionPercent ?? null) !== null ? ` (${percent(booking.commissionPercent)})` : ''}</dt><dd>{rupees(booking.commission)}</dd></div>
+              <div>
+                <dt>
+                  Commission
+                  {booking.commissionType === 'flat' && booking.commissionFlat != null
+                    ? ` (Flat ${rupees(booking.commissionFlat)})`
+                    : (booking.commissionPercent ?? null) !== null ? ` (${percent(booking.commissionPercent)})` : ''}
+                </dt>
+                <dd>{rupees(booking.commission)}</dd>
+              </div>
               <div><dt>Driver earning</dt><dd>{rupees(booking.driverEarning)}</dd></div>
             </dl>
+            {booking.commissionRuleName && <p className="small muted">Rule: {booking.commissionRuleName}</p>}
             {booking.couponCode && <p className="small muted">Coupon {booking.couponCode}</p>}
           </section>
           <section className="card stack">

@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
-import { geoPoint } from './people.js';
-import { BOOKING_TYPES } from './booking.js';
+import { CAR_CATEGORIES, geoPoint, TRANSMISSIONS } from './people.js';
+import { BOOKING_TYPES, PAYMENT_METHODS } from './booking.js';
 
 const { Schema, model } = mongoose;
 const ref = (name) => ({ type: Schema.Types.ObjectId, ref: name });
@@ -27,14 +27,18 @@ const pricingSchema = new Schema({
   monthlyRate: { type: Number, default: 0 },
   nightCharge: { type: Number, default: 0 },
   // Overrides the platform default for this city and booking type; null uses the default.
+  commissionType: { type: String, enum: ['percent', 'flat', null], default: null },
   commissionPercent: { type: Number, min: 0, max: 100, default: null },
+  commissionFlat: { type: Number, min: 0, default: null },
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 pricingSchema.index({ city: 1, bookingType: 1 }, { unique: true });
 
 const settingSchema = new Schema({
   key: { type: String, default: 'global', unique: true },
+  commissionType: { type: String, enum: ['percent', 'flat'], default: 'percent' },
   commissionPercent: { type: Number, default: 20 },
+  commissionFlat: { type: Number, min: 0, default: 0 },
   taxPercent: { type: Number, default: 5 },
   searchRadiusKm: { type: Number, default: 15 },
   maxDriversPerDispatch: { type: Number, default: 10 },
@@ -140,8 +144,30 @@ auditSchema.index({ createdAt: -1 });
 
 const counterSchema = new Schema({ _id: String, seq: { type: Number, default: 0 } });
 
+/** Dynamic commission rule configured from the admin panel. Higher priority wins; null conditions match any value. */
+const commissionRuleSchema = new Schema({
+  name: { type: String, required: true, trim: true },
+  isActive: { type: Boolean, default: true, index: true },
+  priority: { type: Number, default: 100 },
+  city: { ...ref('City'), default: null },
+  bookingType: { type: String, enum: [...BOOKING_TYPES, null], default: null },
+  carCategory: { type: String, enum: [...CAR_CATEGORIES, null], default: null },
+  transmission: { type: String, enum: [...TRANSMISSIONS, null], default: null },
+  paymentMethod: { type: String, enum: [...PAYMENT_METHODS, null], default: null },
+  timeWindow: { type: String, enum: ['any', 'day', 'night'], default: 'any' },
+  minFare: { type: Number, min: 0, default: 0 },
+  maxFare: { type: Number, min: 0, default: null },
+  rateType: { type: String, enum: ['percent', 'flat'], required: true, default: 'percent' },
+  value: { type: Number, min: 0, required: true },
+  minCommission: { type: Number, min: 0, default: 0 },
+  maxCommission: { type: Number, min: 0, default: null },
+  note: { type: String, trim: true },
+}, { timestamps: true });
+commissionRuleSchema.index({ isActive: 1, priority: -1 });
+
 export const City = model('City', citySchema);
 export const Pricing = model('Pricing', pricingSchema);
+export const CommissionRule = model('CommissionRule', commissionRuleSchema);
 export const Setting = model('Setting', settingSchema);
 export const Banner = model('Banner', bannerSchema);
 export const Page = model('Page', pageSchema);

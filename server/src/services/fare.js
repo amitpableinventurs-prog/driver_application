@@ -79,6 +79,80 @@ export function calculateFare({ type, plan, settings, minutes = 0, km = 0, days 
 
 const isRate = (value) => typeof value === 'number' && Number.isFinite(value);
 
+function overrideSpec(source, record) {
+  if (!record) return null;
+  if (record.commissionType === 'flat' && isRate(record.commissionFlat)) {
+    return { source, rateType: 'flat', value: record.commissionFlat };
+  }
+  if (record.commissionType !== 'flat' && isRate(record.commissionPercent)) {
+    return { source, rateType: 'percent', value: record.commissionPercent };
+  }
+  return null;
+}
+
+function ruleSpecificity(rule) {
+  return [
+    Boolean(rule.city),
+    Boolean(rule.bookingType),
+    Boolean(rule.carCategory),
+    Boolean(rule.transmission),
+    Boolean(rule.paymentMethod),
+    Boolean(rule.timeWindow && rule.timeWindow !== 'any'),
+    (rule.minFare ?? 0) > 0,
+    isRate(rule.maxFare),
+  ].filter(Boolean).length;
+}
+
+function ruleMatches(rule, context, settings) {
+  if (rule.isActive === false) return false;
+  if (rule.city && String(rule.city._id || rule.city) !== String(context.city?._id || context.city || '')) return false;
+  if (rule.bookingType && rule.bookingType !== context.bookingType) return false;
+  if (rule.carCategory && rule.carCategory !== context.carCategory) return false;
+  if (rule.transmission && rule.transmission !== context.transmission) return false;
+  if (rule.paymentMethod && rule.paymentMethod !== context.paymentMethod) return false;
+  const subtotal = context.subtotal ?? 0;
+  if ((rule.minFare ?? 0) > subtotal) return false;
+  if (isRate(rule.maxFare) && subtotal > rule.maxFare) return false;
+  if (rule.timeWindow && rule.timeWindow !== 'any') {
+    const night = context.isNight ?? (context.scheduledAt ? isNight(new Date(context.scheduledAt), settings) : false);
+    if (rule.timeWindow === 'night' && !night) return false;
+    if (rule.timeWindow === 'day' && night) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves the commission spec for a trip:
+ * 1. Driver override
+ * 2. Highest-priority matching dynamic rule
+ * 3. Pricing plan override
+ * 4. Platform default
+ */
+export function resolveCommission({ settings, plan, driver, rules = [], context = {} }) {
+  const driverSpec = overrideSpec('driver', driver);
+  if (driverSpec) return driverSpec;
+
+  const matched = rules
+    .filter((rule) => ruleMatches(rule, context, settings))
+    .sort((a, b) => ((b.priority ?? 100) - (a.priority ?? 100)) || (ruleSpecificity(b) - ruleSpecificity(a)))[0];
+  if (matched) {
+    return {
+      source: 'rule',
+      rateType: matched.rateType || 'percent',
+      value: matched.value,
+      minCommission: matched.minCommission || 0,
+      maxCommission: isRate(matched.maxCommission) ? matched.maxCommission : null,
+      ruleId: matched._id,
+      ruleName: matched.name,
+    };
+  }
+
+  const planSpec = overrideSpec('plan', plan);
+  if (planSpec) return planSpec;
+
+  return overrideSpec('default', settings) || { source: 'default', rateType: 'percent', value: settings?.commissionPercent ?? 20 };
+}
+
 /** Commission rate for a trip: the driver's own rate wins, then the pricing plan's, then the platform default. */
 export function commissionPercentFor({ settings, plan, driver }) {
   if (isRate(driver?.commissionPercent)) return driver.commissionPercent;
@@ -87,7 +161,16 @@ export function commissionPercentFor({ settings, plan, driver }) {
 }
 
 /** The platform funds coupons and keeps tax; the driver is paid on the pre-discount fare plus pass-through extras. */
-export function splitEarnings(fare, { commissionPercent }) {
-  const commission = Math.round((fare.subtotal * commissionPercent) / 100);
+export function splitEarnings(fare, spec) {
+  let commission;
+  if (spec?.rateType === 'flat') {
+    commission = Math.round(spec.value || 0);
+  } else {
+    const pct = spec?.rateType === 'percent' ? spec.value : spec?.commissionPercent ?? 0;
+    commission = Math.round((fare.subtotal * pct) / 100);
+    if (isRate(spec?.minCommission) && spec.minCommission > 0) commission = Math.max(commission, Math.round(spec.minCommission));
+    if (isRate(spec?.maxCommission) && spec.maxCommission >= 0) commission = Math.min(commission, Math.round(spec.maxCommission));
+  }
+  commission = Math.min(fare.subtotal, Math.max(0, commission));
   return { commission, driverEarning: fare.subtotal - commission + fare.extraCharges };
 }

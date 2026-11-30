@@ -1,14 +1,16 @@
 import mongoose from 'mongoose';
 import { z } from 'zod';
 import { createApi, created, escapeRegex, ok, paginate } from '../core/api.js';
-import { badRequest } from '../core/errors.js';
-import { date, objectId, searchQuery } from '../core/schemas.js';
+import { badRequest, notFound } from '../core/errors.js';
+import { date, money, objectId, patchOf, searchQuery } from '../core/schemas.js';
 import {
-  Booking, CashCollection, City, COLLECTION_METHODS, Driver, PaymentOrder, Pricing,
+  Booking, BOOKING_TYPES, CAR_CATEGORIES, CashCollection, City, COLLECTION_METHODS,
+  CommissionRule, Driver, PAYMENT_METHODS, PaymentOrder, Pricing, TRANSMISSIONS,
 } from '../models/index.js';
 import { recordCollection } from '../services/cash.js';
+import { resolveCommission, splitEarnings } from '../services/fare.js';
 import { getSettings } from '../services/settings.js';
-import { audit } from './admin-helpers.js';
+import { audit, commissionOverrideBody, parseCommissionOverride } from './admin-helpers.js';
 
 const api = createApi({ prefix: '/admin', tag: 'Admin', auth: 'admin' });
 const CASH = 'Admin: Cash collection';
@@ -180,18 +182,204 @@ api.post('/cash/collections', {
 
 /* ------------------------------ commission ------------------------------ */
 
+const hasOverrideFilter = { $or: [{ commissionPercent: { $ne: null } }, { commissionFlat: { $ne: null } }] };
+
+const ruleBody = z.object({
+  name: z.string().trim().min(2).max(80),
+  isActive: z.boolean().default(true),
+  priority: z.number().int().min(-1000).max(1000).default(100),
+  city: objectId.nullable().optional().transform((v) => v || null),
+  bookingType: z.enum(BOOKING_TYPES).nullable().optional().transform((v) => v || null),
+  carCategory: z.enum(CAR_CATEGORIES).nullable().optional().transform((v) => v || null),
+  transmission: z.enum(TRANSMISSIONS).nullable().optional().transform((v) => v || null),
+  paymentMethod: z.enum(PAYMENT_METHODS).nullable().optional().transform((v) => v || null),
+  timeWindow: z.enum(['any', 'day', 'night']).default('any'),
+  minFare: money.default(0),
+  maxFare: money.nullable().optional().transform((v) => (v === undefined ? null : v)),
+  rateType: z.enum(['percent', 'flat']).default('percent'),
+  value: z.number().min(0).max(500000),
+  minCommission: money.default(0),
+  maxCommission: money.nullable().optional().transform((v) => (v === undefined ? null : v)),
+  note: z.string().trim().max(200).optional().transform((v) => v || undefined),
+});
+
+function validateRuleValues(rule) {
+  if (rule.rateType === 'percent' && rule.value > 100) {
+    throw badRequest('Percentage commission must be between 0 and 100');
+  }
+  if (rule.maxFare !== null && rule.maxFare !== undefined && rule.maxFare < (rule.minFare ?? 0)) {
+    throw badRequest('Max fare must be greater than or equal to min fare');
+  }
+  if (rule.maxCommission !== null && rule.maxCommission !== undefined && rule.maxCommission < (rule.minCommission ?? 0)) {
+    throw badRequest('Max commission must be greater than or equal to min commission');
+  }
+}
+
 api.get('/commission', {
-  summary: 'Commission rates: the platform default and every plan and driver override',
+  summary: 'Commission configuration: default rate, dynamic rules, plan and driver overrides',
   tag: COMMISSION,
   perm: 'finance',
 }, async (_req, res) => {
-  const [settings, plans, drivers] = await Promise.all([
+  const [settings, allPlans, drivers, rules, cities] = await Promise.all([
     getSettings(),
-    Pricing.find({ commissionPercent: { $ne: null } }).select('city bookingType commissionPercent isActive').populate('city', 'name').sort({ city: 1, bookingType: 1 }),
-    Driver.find({ commissionPercent: { $ne: null }, status: { $ne: 'deleted' } })
-      .select('name phone city commissionPercent status').populate('city', 'name').sort({ name: 1 }),
+    Pricing.find().select('city bookingType commissionType commissionPercent commissionFlat isActive').populate('city', 'name').sort({ city: 1, bookingType: 1 }).lean(),
+    Driver.find({ ...hasOverrideFilter, status: { $ne: 'deleted' } })
+      .select('name phone city commissionType commissionPercent commissionFlat status').populate('city', 'name').sort({ name: 1 }).lean(),
+    CommissionRule.find().populate('city', 'name').sort({ priority: -1, createdAt: -1 }).lean(),
+    City.find().select('name state isActive').sort({ name: 1 }).lean(),
   ]);
-  ok(res, { defaultPercent: settings.commissionPercent, plans, drivers });
+  const plans = allPlans.filter((plan) => (plan.commissionPercent ?? null) !== null || (plan.commissionFlat ?? null) !== null);
+  ok(res, {
+    defaultType: settings.commissionType || 'percent',
+    defaultPercent: settings.commissionPercent,
+    defaultFlat: settings.commissionFlat || 0,
+    plans,
+    allPlans,
+    drivers,
+    rules,
+    cities,
+  });
+});
+
+api.put('/commission/default', {
+  summary: 'Update the platform default commission rate or type',
+  tag: COMMISSION,
+  perm: 'finance',
+  body: z.object({
+    commissionType: z.enum(['percent', 'flat']).default('percent'),
+    commissionPercent: z.number().min(0).max(100).optional(),
+    commissionFlat: money.optional(),
+  }),
+}, async (req, res) => {
+  const settings = await getSettings();
+  const { commissionType, commissionPercent, commissionFlat } = req.body;
+  if (commissionType === 'flat') {
+    if (typeof commissionFlat !== 'number') throw badRequest('Enter a flat commission amount');
+    settings.commissionType = 'flat';
+    settings.commissionFlat = commissionFlat;
+  } else {
+    if (typeof commissionPercent !== 'number') throw badRequest('Enter a commission percentage');
+    settings.commissionType = 'percent';
+    settings.commissionPercent = commissionPercent;
+  }
+  await settings.save();
+  await audit(req, 'update_commission_default', 'settings', settings._id, {
+    commissionType: settings.commissionType,
+    commissionPercent: settings.commissionPercent,
+    commissionFlat: settings.commissionFlat,
+  });
+  ok(res, {
+    defaultType: settings.commissionType,
+    defaultPercent: settings.commissionPercent,
+    defaultFlat: settings.commissionFlat,
+  }, 'Default commission updated');
+});
+
+api.patch('/commission/plans/:id', {
+  summary: 'Set or clear a custom commission rate for a pricing plan',
+  tag: COMMISSION,
+  perm: 'finance',
+  body: commissionOverrideBody,
+}, async (req, res) => {
+  const override = parseCommissionOverride(req.body);
+  const plan = await Pricing.findByIdAndUpdate(req.params.id, override, { returnDocument: 'after' }).populate('city', 'name');
+  if (!plan) throw notFound('Pricing plan not found');
+  await audit(req, 'set_plan_commission', 'pricing plan', plan._id, override);
+  ok(res, plan, override.commissionType === null ? 'Plan is back on standard commission' : 'Plan commission updated');
+});
+
+api.get('/commission/drivers', {
+  summary: 'Search drivers to assign a custom commission rate',
+  tag: COMMISSION,
+  perm: 'finance',
+  query: searchQuery,
+}, async (req, res) => {
+  const filter = { ...nameOrPhone(req.q.search), status: { $ne: 'deleted' } };
+  const items = await Driver.find(filter)
+    .select('name phone city commissionType commissionPercent commissionFlat status')
+    .populate('city', 'name')
+    .sort({ name: 1 })
+    .limit(20)
+    .lean();
+  ok(res, { items });
+});
+
+api.post('/commission/rules', {
+  summary: 'Create a dynamic commission rule',
+  tag: COMMISSION,
+  perm: 'finance',
+  body: ruleBody,
+}, async (req, res) => {
+  validateRuleValues(req.body);
+  if (req.body.city && !(await City.exists({ _id: req.body.city }))) throw badRequest('City not found');
+  const rule = await CommissionRule.create(req.body);
+  await rule.populate('city', 'name');
+  await audit(req, 'create', 'commission rule', rule._id, { name: rule.name, rateType: rule.rateType, value: rule.value });
+  created(res, rule, 'Commission rule created');
+});
+
+api.patch('/commission/rules/:id', {
+  summary: 'Update or toggle a dynamic commission rule',
+  tag: COMMISSION,
+  perm: 'finance',
+  body: patchOf(ruleBody),
+}, async (req, res) => {
+  const existing = await CommissionRule.findById(req.params.id);
+  if (!existing) throw notFound('Commission rule not found');
+  const merged = { ...existing.toObject(), ...req.body };
+  validateRuleValues(merged);
+  if (req.body.city && !(await City.exists({ _id: req.body.city }))) throw badRequest('City not found');
+  Object.assign(existing, req.body);
+  await existing.save();
+  await existing.populate('city', 'name');
+  await audit(req, 'update', 'commission rule', existing._id, req.body);
+  ok(res, existing, 'Commission rule updated');
+});
+
+api.delete('/commission/rules/:id', {
+  summary: 'Delete a dynamic commission rule',
+  tag: COMMISSION,
+  perm: 'finance',
+}, async (req, res) => {
+  const rule = await CommissionRule.findByIdAndDelete(req.params.id);
+  if (!rule) throw notFound('Commission rule not found');
+  await audit(req, 'delete', 'commission rule', rule._id, { name: rule.name });
+  ok(res, { deleted: true }, 'Commission rule deleted');
+});
+
+api.post('/commission/preview', {
+  summary: 'Simulate which commission rule applies and calculate earnings',
+  tag: COMMISSION,
+  perm: 'finance',
+  body: z.object({
+    cityId: objectId.optional(),
+    bookingType: z.enum(BOOKING_TYPES).default('hourly'),
+    carCategory: z.enum(CAR_CATEGORIES).default('sedan'),
+    transmission: z.enum(TRANSMISSIONS).default('manual'),
+    paymentMethod: z.enum(PAYMENT_METHODS).default('cash'),
+    subtotal: z.number().int().min(1).max(10000000).default(500),
+    extraCharges: money.default(0),
+    isNight: z.boolean().default(false),
+    driverId: objectId.optional(),
+  }),
+}, async (req, res) => {
+  const { cityId, bookingType, carCategory, transmission, paymentMethod, subtotal, extraCharges, isNight: night, driverId } = req.body;
+  const [settings, plan, driver, rules] = await Promise.all([
+    getSettings(),
+    cityId ? Pricing.findOne({ city: cityId, bookingType }).lean() : null,
+    driverId ? Driver.findById(driverId).select('name phone commissionType commissionPercent commissionFlat').lean() : null,
+    CommissionRule.find({ isActive: true }).lean(),
+  ]);
+  const spec = resolveCommission({
+    settings,
+    plan,
+    driver,
+    rules,
+    context: { city: cityId, bookingType, carCategory, transmission, paymentMethod, subtotal, isNight: night },
+  });
+  const split = splitEarnings({ subtotal, extraCharges }, spec);
+  const effectivePercent = subtotal ? Math.round((split.commission / subtotal) * 1000) / 10 : 0;
+  ok(res, { spec, ...split, subtotal, extraCharges, effectivePercent });
 });
 
 const effective = (row) => ({ ...row, effectivePercent: row.fares ? Math.round((row.commission / row.fares) * 1000) / 10 : 0 });
@@ -216,16 +404,17 @@ api.get('/reports/commission', {
     { $sort: { commission: -1 } },
     { $limit: limit },
   ]);
-  const [[totals], byType, byCity, byDriver, byRate] = await Promise.all([
+  const [[totals], byType, byCity, byDriver, byRate, bySource] = await Promise.all([
     Booking.aggregate([{ $match: match }, { $group: { _id: null, ...sums } }]),
     group('$type'),
     group('$city'),
     group('$driver', 50),
-    group('$commissionPercent'),
+    group({ type: { $ifNull: ['$commissionType', 'percent'] }, percent: '$commissionPercent', flat: '$commissionFlat' }),
+    group({ $ifNull: ['$commissionSource', 'default'] }),
   ]);
   const [cities, drivers] = await Promise.all([
     City.find({ _id: { $in: byCity.map((row) => row._id) } }).select('name').lean(),
-    Driver.find({ _id: { $in: byDriver.map((row) => row._id) } }).select('name phone commissionPercent').lean(),
+    Driver.find({ _id: { $in: byDriver.map((row) => row._id) } }).select('name phone commissionType commissionPercent commissionFlat').lean(),
   ]);
   const cityName = byId(cities);
   const driverOf = byId(drivers);
@@ -236,9 +425,15 @@ api.get('/reports/commission', {
     byType: byType.map(({ _id, ...row }) => effective({ type: _id, ...row })),
     byCity: byCity.map(({ _id, ...row }) => effective({ cityId: _id, city: cityName.get(String(_id))?.name || 'Unknown', ...row })),
     byDriver: byDriver.map(({ _id, ...row }) => effective({ driverId: _id, ...driverOf.get(String(_id)), ...row })),
+    bySource: bySource.map(({ _id, ...row }) => effective({ source: _id, ...row })),
     byRate: byRate
-      .map(({ _id, ...row }) => effective({ percent: _id ?? null, ...row }))
-      .sort((a, b) => (a.percent ?? -1) - (b.percent ?? -1)),
+      .map(({ _id, ...row }) => effective({
+        rateType: _id?.type || 'percent',
+        percent: _id?.type === 'flat' ? null : (_id?.percent ?? null),
+        flat: _id?.type === 'flat' ? (_id?.flat ?? null) : null,
+        ...row,
+      }))
+      .sort((a, b) => (a.percent ?? 999999) - (b.percent ?? 999999)),
   });
 });
 

@@ -1,7 +1,34 @@
+import { z } from 'zod';
 import { created, ok, paginate } from '../core/api.js';
-import { notFound } from '../core/errors.js';
-import { pageQuery, patchOf } from '../core/schemas.js';
+import { badRequest, notFound } from '../core/errors.js';
+import { money, pageQuery, patchOf } from '../core/schemas.js';
 import { AuditLog } from '../models/index.js';
+
+export const commissionOverrideBody = z.object({
+  commissionType: z.enum(['percent', 'flat']).nullable().optional(),
+  commissionPercent: z.number().min(0).max(100).nullable().optional(),
+  commissionFlat: money.nullable().optional(),
+});
+
+export function parseCommissionOverride(input) {
+  const { commissionType, commissionPercent, commissionFlat } = input;
+  const clearing = commissionType === null || (
+    commissionType === undefined && commissionPercent === null && (commissionFlat === null || commissionFlat === undefined)
+  );
+  if (clearing) return { commissionType: null, commissionPercent: null, commissionFlat: null };
+
+  const type = commissionType || (typeof commissionFlat === 'number' ? 'flat' : 'percent');
+  if (type === 'flat') {
+    if (typeof commissionFlat !== 'number' || !Number.isFinite(commissionFlat) || commissionFlat < 0) {
+      throw badRequest('Enter a valid flat commission amount');
+    }
+    return { commissionType: 'flat', commissionPercent: null, commissionFlat: Math.round(commissionFlat) };
+  }
+  if (typeof commissionPercent !== 'number' || !Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) {
+    throw badRequest('Commission percent must be between 0 and 100');
+  }
+  return { commissionType: 'percent', commissionPercent, commissionFlat: null };
+}
 
 export function audit(req, action, entity, entityId, meta) {
   return AuditLog.create({

@@ -10,7 +10,7 @@ import {
 import { notify } from '../services/notify.js';
 import { getSettings } from '../services/settings.js';
 import { credit, debit } from '../services/wallet.js';
-import { audit } from './admin-helpers.js';
+import { audit, commissionOverrideBody, parseCommissionOverride } from './admin-helpers.js';
 
 const api = createApi({ prefix: '/admin', tag: 'Admin', auth: 'admin' });
 const CUSTOMERS = 'Admin: Customers';
@@ -126,7 +126,9 @@ api.get('/drivers/:id', { summary: 'Driver detail with documents and recent trip
     bookings,
     transactions,
     requiredDocuments: REQUIRED_DOCUMENTS,
+    defaultCommissionType: settings.commissionType || 'percent',
     defaultCommissionPercent: settings.commissionPercent,
+    defaultCommissionFlat: settings.commissionFlat || 0,
     duesLimit: settings.driverMinWalletBalance,
   });
 });
@@ -239,26 +241,34 @@ api.patch('/drivers/:id/commission', {
   summary: 'Set or clear a custom commission rate for one driver',
   tag: DRIVERS,
   perm: 'finance',
-  body: z.object({ commissionPercent: z.number().min(0).max(100).nullable() }),
+  body: commissionOverrideBody,
 }, async (req, res) => {
-  const { commissionPercent } = req.body;
+  const override = parseCommissionOverride(req.body);
   const driver = await Driver.findOneAndUpdate(
     { _id: req.params.id, status: { $ne: 'deleted' } },
-    { commissionPercent },
+    override,
     { returnDocument: 'before' },
   );
   if (!driver) throw notFound('Driver not found');
-  await audit(req, 'set_commission', 'driver', driver._id, { from: driver.commissionPercent, to: commissionPercent });
-  if (driver.commissionPercent !== commissionPercent) {
+  await audit(req, 'set_commission', 'driver', driver._id, {
+    from: { type: driver.commissionType, percent: driver.commissionPercent, flat: driver.commissionFlat },
+    to: override,
+  });
+  const changed = driver.commissionPercent !== override.commissionPercent
+    || driver.commissionFlat !== override.commissionFlat
+    || (driver.commissionType || null) !== override.commissionType;
+  if (changed) {
+    const cleared = override.commissionType === null;
+    const rateLabel = override.commissionType === 'flat' ? `₹${override.commissionFlat} flat` : `${override.commissionPercent}%`;
     await notify('driver', driver._id, {
       title: 'Commission rate updated',
-      body: commissionPercent === null
+      body: cleared
         ? 'Your trips now use the standard commission rate.'
-        : `Your commission is now ${commissionPercent}% on trips you accept from now on.`,
+        : `Your commission is now ${rateLabel} on trips you accept from now on.`,
       type: 'payment',
     });
   }
-  ok(res, { commissionPercent });
+  ok(res, override);
 });
 
 api.post('/drivers/:id/wallet', { summary: 'Credit or debit a driver wallet', tag: DRIVERS, perm: 'finance', body: walletBody }, async (req, res) => {

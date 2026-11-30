@@ -60,7 +60,9 @@ crud(api, '/pricing', Pricing, {
     stayAllowancePerNight: money.default(0),
     monthlyRate: money.default(0),
     nightCharge: money.default(0),
+    commissionType: z.enum(['percent', 'flat']).nullable().default(null),
     commissionPercent: z.number().min(0).max(100).nullable().default(null),
+    commissionFlat: money.nullable().default(null),
     isActive: z.boolean().default(true),
   }),
 });

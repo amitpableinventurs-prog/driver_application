@@ -46,6 +46,8 @@ const addressSchema = new Schema({
 export const DOCUMENT_TYPES = ['driving_license', 'aadhaar', 'pan', 'police_verification', 'photo'];
 export const REQUIRED_DOCUMENTS = ['driving_license', 'aadhaar', 'photo'];
 export const BANK_STATUSES = ['not_added', 'pending', 'approved', 'rejected'];
+export const TRANSMISSIONS = ['manual', 'automatic'];
+export const CAR_CATEGORIES = ['hatchback', 'sedan', 'suv', 'luxury'];
 
 const documentSchema = new Schema({
   type: { type: String, enum: DOCUMENT_TYPES, required: true },
@@ -85,8 +87,10 @@ const driverSchema = new Schema({
   bankRejectionReason: String,
   bankSubmittedAt: Date,
   bankReviewedAt: Date,
-  // Custom rate for this driver; null uses the pricing plan's rate or the platform default.
+  // Custom rate for this driver; null uses dynamic rules, the pricing plan's rate, or the platform default.
+  commissionType: { type: String, enum: ['percent', 'flat', null], default: null },
   commissionPercent: { type: Number, min: 0, max: 100, default: null },
+  commissionFlat: { type: Number, min: 0, default: null },
   isOnline: { type: Boolean, default: false, index: true },
   location: geoPoint,
   heading: Number,

@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import { badRequest, conflict, forbidden, notFound } from '../core/errors.js';
 import {
-  ACTIVE_STATUSES, Booking, Car, City, Coupon, Customer, Driver, Pricing, Review, nextSequence,
+  ACTIVE_STATUSES, Booking, Car, City, CommissionRule, Coupon, Customer, Driver, Pricing, Review, nextSequence,
 } from '../models/index.js';
 import {
-  AVG_HIGHWAY_KMPH, calculateFare, commissionPercentFor, roadKm, splitEarnings, travelMinutes,
+  AVG_HIGHWAY_KMPH, calculateFare, resolveCommission, roadKm, splitEarnings, travelMinutes,
 } from './fare.js';
 import { getSettings } from './settings.js';
 import { credit, debit } from './wallet.js';
@@ -25,12 +25,15 @@ const toLatLng = (place) => ({ lng: place.location.coordinates[0], lat: place.lo
 /* ------------------------------ views ------------------------------ */
 
 const INTERNAL_FIELDS = ['notifiedDrivers', 'rejectedBy', 'assignedByAdmin', 'dispatchAt', 'searchExpiresAt', '__v'];
+const COMMISSION_INTERNAL_FIELDS = [
+  'commission', 'commissionSource', 'commissionType', 'commissionPercent', 'commissionFlat',
+  'commissionMin', 'commissionMax', 'commissionRule', 'commissionRuleName',
+];
 
 export function customerView(booking) {
   const view = booking.toObject();
   INTERNAL_FIELDS.forEach((field) => delete view[field]);
-  delete view.commission;
-  delete view.commissionPercent;
+  COMMISSION_INTERNAL_FIELDS.forEach((field) => delete view[field]);
   delete view.driverEarning;
   // The customer reads this code out to the driver; it has no use once the trip has started.
   if (!['pending', 'searching', 'accepted', 'arrived'].includes(view.status)) delete view.startOtp;
@@ -45,7 +48,9 @@ export function driverView(booking, { offer = false } = {}) {
   const view = booking.toObject();
   INTERNAL_FIELDS.forEach((field) => delete view[field]);
   delete view.startOtp; // the driver must get this from the customer, it proves they are together
-  delete view.commission;
+  COMMISSION_INTERNAL_FIELDS.forEach((field) => {
+    if (field !== 'commissionPercent') delete view[field];
+  });
   delete view.couponCode;
   if (view.customer && typeof view.customer === 'object') {
     if (offer || !ACTIVE_STATUSES.includes(view.status)) delete view.customer.phone;
@@ -191,8 +196,23 @@ export async function createBooking(customer, input) {
 
   const dispatchAt = instant ? new Date(now) : new Date(trip.scheduledAt.getTime() - settings.dispatchLeadMinutes * MINUTE);
   const dispatchNow = dispatchAt.getTime() <= now;
-  // An estimate at the plan's rate; the accepting driver's own rate replaces it on accept.
-  const { commission, driverEarning } = splitEarnings(fare, { commissionPercent: commissionPercentFor({ settings, plan }) });
+  // An estimate using active rules and the plan's rate; the accepting driver's rate replaces it on accept.
+  const rules = await activeRules();
+  const spec = resolveCommission({
+    settings,
+    plan,
+    rules,
+    context: {
+      city: input.cityId,
+      bookingType: input.type,
+      carCategory: car.category,
+      transmission: car.transmission,
+      paymentMethod: input.paymentMethod,
+      subtotal: fare.subtotal,
+      scheduledAt: trip.scheduledAt,
+    },
+  });
+  const { commission, driverEarning } = splitEarnings(fare, spec);
 
   const booking = await Booking.create({
     bookingNo: `DG${await nextSequence('booking')}`,
@@ -254,13 +274,61 @@ export function eligibleDrivers(booking, settings, { exclude = [], limit = setti
 }
 
 const planOf = (booking) => Pricing.findOne({ city: booking.city, bookingType: booking.type });
+const activeRules = () => CommissionRule.find({ isActive: true }).lean();
+
+const bookingContext = (booking, subtotal = booking.fareEstimate?.subtotal ?? 0) => ({
+  city: booking.city,
+  bookingType: booking.type,
+  carCategory: booking.carSnapshot?.category,
+  transmission: booking.carSnapshot?.transmission,
+  paymentMethod: booking.paymentMethod,
+  subtotal,
+  scheduledAt: booking.scheduledAt,
+});
+
+function lockedSpecFromBooking(booking) {
+  if (booking.commissionType === 'flat' && typeof booking.commissionFlat === 'number') {
+    return {
+      source: booking.commissionSource || 'default',
+      rateType: 'flat',
+      value: booking.commissionFlat,
+      ruleId: booking.commissionRule,
+      ruleName: booking.commissionRuleName,
+    };
+  }
+  if (typeof booking.commissionPercent === 'number') {
+    return {
+      source: booking.commissionSource || 'default',
+      rateType: 'percent',
+      value: booking.commissionPercent,
+      minCommission: booking.commissionMin || 0,
+      maxCommission: booking.commissionMax ?? null,
+      ruleId: booking.commissionRule,
+      ruleName: booking.commissionRuleName,
+    };
+  }
+  return null;
+}
+
+function commissionLockFields(spec) {
+  return {
+    commissionSource: spec.source,
+    commissionType: spec.rateType,
+    commissionPercent: spec.rateType === 'percent' ? spec.value : null,
+    commissionFlat: spec.rateType === 'flat' ? spec.value : null,
+    commissionMin: spec.minCommission || null,
+    commissionMax: spec.maxCommission ?? null,
+    commissionRule: spec.ruleId || null,
+    commissionRuleName: spec.ruleName || null,
+  };
+}
 
 /** The offer one driver sees, with the earning worked out at the rate that driver would actually pay. */
-function offerFor(booking, driver, settings, plan) {
+function offerFor(booking, driver, settings, plan, rules) {
   const offer = driverView(booking, { offer: true });
   if (booking.fareEstimate) {
-    const commissionPercent = commissionPercentFor({ settings, plan, driver });
-    offer.driverEarning = splitEarnings(booking.fareEstimate, { commissionPercent }).driverEarning;
+    const spec = resolveCommission({ settings, plan, driver, rules, context: bookingContext(booking) });
+    offer.driverEarning = splitEarnings(booking.fareEstimate, spec).driverEarning;
   }
   return offer;
 }
@@ -271,9 +339,9 @@ export async function dispatch(booking, settings) {
   const drivers = await eligibleDrivers(booking, settings, { exclude });
   if (!drivers.length) return 0;
   await Booking.updateOne({ _id: booking._id }, { $addToSet: { notifiedDrivers: { $each: drivers.map((d) => d._id) } } });
-  const plan = await planOf(booking);
+  const [plan, rules] = await Promise.all([planOf(booking), activeRules()]);
   for (const driver of drivers) {
-    emitTo(rooms.driver(driver._id), 'booking:offer', offerFor(booking, driver, settings, plan));
+    emitTo(rooms.driver(driver._id), 'booking:offer', offerFor(booking, driver, settings, plan, rules));
     await sendPush('driver', driver._id, { title: 'New booking request', body: booking.pickup.address, data: { bookingId: String(booking._id) } });
   }
   return drivers.length;
@@ -289,9 +357,12 @@ export async function availableForDriver(driver) {
     'carSnapshot.category': { $in: driver.carCategories },
     'pickup.location': { $near: { $geometry: driver.location, $maxDistance: settings.searchRadiusKm * 1000 } },
   }).limit(20).populate('customer', 'name rating');
-  const plans = await Pricing.find({ city: { $in: [...new Set(bookings.map((booking) => String(booking.city)))] } });
+  const [plans, rules] = await Promise.all([
+    Pricing.find({ city: { $in: [...new Set(bookings.map((booking) => String(booking.city)))] } }),
+    activeRules(),
+  ]);
   const planFor = (booking) => plans.find((plan) => plan.city.equals(booking.city) && plan.bookingType === booking.type);
-  return bookings.map((booking) => offerFor(booking, driver, settings, planFor(booking)));
+  return bookings.map((booking) => offerFor(booking, driver, settings, planFor(booking), rules));
 }
 
 /* ------------------------------ driver actions ------------------------------ */
@@ -335,12 +406,13 @@ export async function acceptBooking(driverId, bookingId, { adminId } = {}) {
     const nearTerm = await ensureCanTake(driver, booking, settings, adminId);
 
     // The rate is fixed here, so the earning the driver accepted is the one they are paid on.
-    const commissionPercent = commissionPercentFor({ settings, plan: await planOf(booking), driver });
+    const [plan, rules] = await Promise.all([planOf(booking), activeRules()]);
+    const spec = resolveCommission({ settings, plan, driver, rules, context: bookingContext(booking) });
     const set = {
       driver: driver._id,
       acceptedAt: new Date(),
-      commissionPercent,
-      ...splitEarnings(booking.fareEstimate, { commissionPercent }),
+      ...commissionLockFields(spec),
+      ...splitEarnings(booking.fareEstimate, spec),
     };
     if (adminId) set.assignedByAdmin = adminId;
     const updated = await transition({ _id: bookingId, driver: null }, ['pending', 'searching'], 'accepted', set, adminId ? 'admin' : 'driver');
@@ -420,14 +492,15 @@ export async function endTrip(driver, bookingId, { extraCharges = 0, lat, lng })
   const coupon = booking.coupon ? await Coupon.findById(booking.coupon) : null;
   const end = Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
   const { fare, endAt, km } = finalFare(booking, plan, settings, { extraCharges, end, coupon });
-  const commissionPercent = booking.commissionPercent ?? commissionPercentFor({ settings, plan, driver });
-  const { commission, driverEarning } = splitEarnings(fare, { commissionPercent });
+  const spec = lockedSpecFromBooking(booking)
+    || resolveCommission({ settings, plan, driver, rules: await activeRules(), context: bookingContext(booking, fare.subtotal) });
+  const { commission, driverEarning } = splitEarnings(fare, spec);
 
   const updated = await transition(
     { _id: bookingId, driver: driver._id },
     ['in_progress'],
     'completed',
-    { endedAt: endAt, fareFinal: fare, commissionPercent, commission, driverEarning, estimatedKm: km, paymentStatus: 'pending' },
+    { endedAt: endAt, fareFinal: fare, ...commissionLockFields(spec), commission, driverEarning, estimatedKm: km, paymentStatus: 'pending' },
     'driver',
   );
   if (!updated) throw conflict('This trip is not in progress', 'INVALID_STATE');
@@ -552,15 +625,21 @@ export async function cancelByDriver(driver, bookingId, reason) {
   const current = await Booking.findOne({ _id: bookingId, driver: driver._id });
   if (!current) throw notFound('Booking not found');
   const now = new Date();
-  // The next driver's rate is set when they accept; until then the estimate is back at the plan's rate.
-  const estimate = splitEarnings(current.fareEstimate, { commissionPercent: commissionPercentFor({ settings, plan: await planOf(current) }) });
+  // The next driver's rate is set when they accept; until then the estimate is back at the rule/plan/default rate.
+  const [plan, rules] = await Promise.all([planOf(current), activeRules()]);
+  const spec = resolveCommission({ settings, plan, rules, context: bookingContext(current) });
+  const estimate = splitEarnings(current.fareEstimate, spec);
   const booking = await Booking.findOneAndUpdate(
     { _id: bookingId, driver: driver._id, status: { $in: ['accepted', 'arrived'] } },
     {
       $set: {
         status: 'searching', searchExpiresAt: searchDeadline(current.scheduledAt, current.isInstant, settings), notifiedDrivers: [], ...estimate,
       },
-      $unset: { driver: 1, acceptedAt: 1, arrivedAt: 1, commissionPercent: 1 },
+      $unset: {
+        driver: 1, acceptedAt: 1, arrivedAt: 1,
+        commissionSource: 1, commissionType: 1, commissionPercent: 1, commissionFlat: 1,
+        commissionMin: 1, commissionMax: 1, commissionRule: 1, commissionRuleName: 1,
+      },
       $addToSet: { rejectedBy: driver._id },
       $push: { statusHistory: { status: 'searching', at: now, by: `driver_cancelled: ${reason}` } },
     },

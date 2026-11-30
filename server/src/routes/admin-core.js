@@ -132,8 +132,10 @@ api.put('/settings', {
   tag: 'Admin: Settings',
   perm: 'settings',
   body: z.object({
-    commissionPercent: whole(100),
-    taxPercent: whole(100),
+    commissionType: z.enum(['percent', 'flat']),
+    commissionPercent: z.number().min(0).max(100),
+    commissionFlat: money,
+    taxPercent: z.number().min(0).max(100),
     searchRadiusKm: z.number().int().min(1).max(100),
     maxDriversPerDispatch: z.number().int().min(1).max(100),
     searchTimeoutSeconds: z.number().int().min(30).max(3600),

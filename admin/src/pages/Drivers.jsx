@@ -7,7 +7,7 @@ import {
 import { api, openBlob } from '../client.js';
 import { WalletModal, TransactionsCard } from '../components/Wallet.jsx';
 import { CollectionModal } from '../components/Collection.jsx';
-import { DriverRateModal } from '../components/DriverRate.jsx';
+import { DriverRateModal, formatCommissionRate } from '../components/DriverRate.jsx';
 
 const BANK_LABELS = { not_added: 'Not added', pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' };
 const BankBadge = ({ status }) => <Badge value={status === 'not_added' ? 'none' : status} label={BANK_LABELS[status] || words(status)} />;
@@ -108,11 +108,13 @@ export function DriverDetail({ me }) {
   if (loading && !data) return <Spinner />;
   if (error && !data) return <ErrorBox error={error} onRetry={reload} />;
 
-  const { driver, bookings, transactions, requiredDocuments, defaultCommissionPercent, duesLimit } = data;
+  const { driver, bookings, transactions, requiredDocuments, defaultCommissionType, defaultCommissionPercent, defaultCommissionFlat, duesLimit } = data;
   const approvedTypes = driver.documents.filter((d) => d.status === 'approved').map((d) => d.type);
   const missing = requiredDocuments.filter((type) => !approvedTypes.includes(type));
   const canFinance = me.permissions.includes('finance');
-  const hasCustomRate = (driver.commissionPercent ?? null) !== null;
+  const customRate = formatCommissionRate(driver);
+  const hasCustomRate = Boolean(customRate);
+  const defaultRateLabel = defaultCommissionType === 'flat' ? rupees(defaultCommissionFlat) + ' flat' : percent(defaultCommissionPercent);
   const dues = Math.max(0, -driver.walletBalance);
 
   const approveKyc = async () => {
@@ -122,7 +124,7 @@ export function DriverDetail({ me }) {
     if (await run(() => api.post(`/admin/drivers/${id}/bank`, { decision: 'approved' }), 'Bank details approved. The driver can request payouts.')) reload();
   };
   const resetRate = async () => {
-    if (await run(() => api.patch(`/admin/drivers/${id}/commission`, { commissionPercent: null }), 'Back on the standard rate')) reload();
+    if (await run(() => api.patch(`/admin/drivers/${id}/commission`, { commissionType: null, commissionPercent: null, commissionFlat: null }), 'Back on the standard rate')) reload();
   };
   const reactivate = async () => {
     if (await run(() => api.patch(`/admin/drivers/${id}/status`, { status: 'active' }), 'Driver reactivated')) reload();
@@ -241,15 +243,24 @@ export function DriverDetail({ me }) {
               )}
             </div>
             {hasCustomRate
-              ? <p><strong>{percent(driver.commissionPercent)}</strong> <span className="muted small">own rate, on bookings accepted from when it was set</span></p>
-              : <p className="muted small">Standard: the city plan's rate if it has one, otherwise {percent(defaultCommissionPercent)}.</p>}
+              ? <p><strong>{customRate}</strong> <span className="muted small">own rate, on bookings accepted from when it was set</span></p>
+              : <p className="muted small">Standard: matching dynamic rules or the city plan's rate if set, otherwise {defaultRateLabel}.</p>}
           </section>
         </div>
       </div>
 
       {dialog === 'wallet' && <WalletModal path={`/admin/drivers/${id}/wallet`} name={driver.name} onClose={() => setDialog(null)} onDone={reload} />}
       {dialog === 'collect' && <CollectionModal driver={driver} onClose={() => setDialog(null)} onDone={() => reload({ quiet: true })} />}
-      {dialog === 'rate' && <DriverRateModal driver={driver} defaultPercent={defaultCommissionPercent} onClose={() => setDialog(null)} onDone={() => reload({ quiet: true })} />}
+      {dialog === 'rate' && (
+        <DriverRateModal
+          driver={driver}
+          defaultPercent={defaultCommissionPercent}
+          defaultType={defaultCommissionType}
+          defaultFlat={defaultCommissionFlat}
+          onClose={() => setDialog(null)}
+          onDone={() => reload({ quiet: true })}
+        />
+      )}
       {dialog === 'rejectBank' && (
         <PromptModal
           title={driver.bankStatus === 'approved' ? 'Revoke bank approval' : 'Reject bank details'}

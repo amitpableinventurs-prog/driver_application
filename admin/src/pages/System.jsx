@@ -6,8 +6,8 @@ import { api } from '../client.js';
 
 const GROUPS = [
   ['Money', [
-    ['commissionPercent', 'Default commission (%)', 'Taken from the fare before tax. Pricing plans and drivers can have their own rate.'],
-    ['taxPercent', 'Tax (%)', 'Applied after discount'],
+    ['commissionPercent', 'Default commission (%)', 'Taken from the fare before tax (unless flat mode is set in Commission).', '0.5'],
+    ['taxPercent', 'Tax (%)', 'Applied after discount', '0.5'],
     ['minPayoutAmount', 'Minimum payout (₹)'],
     ['driverMinWalletBalance', 'Driver dues limit (₹)', 'Negative number. Below this a driver cannot go online.'],
   ]],
@@ -61,9 +61,9 @@ export function Settings() {
           <section className="card" key={title}>
             <h2 style={{ marginBottom: 12 }}>{title}</h2>
             <div className="form-grid">
-              {fields.map(([key, label, hint]) => (
+              {fields.map(([key, label, hint, step = '1']) => (
                 <Field key={key} label={label} hint={hint}>
-                  <input type="number" step="1" required value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
+                  <input type="number" step={step} required value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
                 </Field>
               ))}
             </div>

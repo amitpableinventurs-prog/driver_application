@@ -58,7 +58,14 @@ export function Pricing() {
         { label: 'Type', render: (p) => tripType(p.bookingType) },
         { label: 'Rate', render: summary },
         { label: 'Night charge', render: (p) => (p.nightCharge ? rupees(p.nightCharge) : '—') },
-        { label: 'Commission', render: (p) => (p.commissionPercent ?? null) === null ? <span className="muted">Default</span> : percent(p.commissionPercent) },
+        {
+          label: 'Commission',
+          render: (p) => {
+            if (p.commissionType === 'flat' && p.commissionFlat != null) return `${rupees(p.commissionFlat)} flat`;
+            if ((p.commissionPercent ?? null) !== null) return percent(p.commissionPercent);
+            return <span className="muted">Default</span>;
+          },
+        },
         { label: 'Status', render: active },
       ]}
       fields={[
