@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { geoPoint } from './people.js';
+import { BOOKING_TYPES } from './booking.js';
 
 const { Schema, model } = mongoose;
 const ref = (name) => ({ type: Schema.Types.ObjectId, ref: name });
@@ -13,7 +14,7 @@ const citySchema = new Schema({
 
 const pricingSchema = new Schema({
   city: { ...ref('City'), required: true },
-  bookingType: { type: String, enum: ['hourly', 'oneway', 'outstation', 'monthly'], required: true },
+  bookingType: { type: String, enum: BOOKING_TYPES, required: true },
   baseFare: { type: Number, default: 0 },
   includedHours: { type: Number, default: 0 },
   extraHourRate: { type: Number, default: 0 },
@@ -25,6 +26,8 @@ const pricingSchema = new Schema({
   stayAllowancePerNight: { type: Number, default: 0 },
   monthlyRate: { type: Number, default: 0 },
   nightCharge: { type: Number, default: 0 },
+  // Overrides the platform default for this city and booking type; null uses the default.
+  commissionPercent: { type: Number, min: 0, max: 100, default: null },
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 pricingSchema.index({ city: 1, bookingType: 1 }, { unique: true });

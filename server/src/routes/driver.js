@@ -6,7 +6,9 @@ import { revokeAllSessions } from '../core/auth.js';
 import { badRequest, conflict, forbidden, notFound } from '../core/errors.js';
 import { date, email, lat, lng, money, objectId, pageQuery } from '../core/schemas.js';
 import { privateDocument, privatePathFor } from '../core/upload.js';
-import { ACTIVE_STATUSES, Booking, DOCUMENT_TYPES, Payout, REQUIRED_DOCUMENTS, Transaction } from '../models/index.js';
+import {
+  ACTIVE_STATUSES, Booking, CashCollection, DOCUMENT_TYPES, Payout, REQUIRED_DOCUMENTS, Transaction,
+} from '../models/index.js';
 import {
   acceptBooking, availableForDriver, cancelByDriver, collectCash, driverView, endTrip, markArrived, rejectBooking, startTrip, submitReview,
 } from '../services/bookings.js';
@@ -54,17 +56,27 @@ api.patch('/me/bank', {
     upiId: z.string().trim().max(60).optional(),
   }),
 }, async (req, res) => {
+  const current = req.user.bank || {};
+  const unchanged = ['accountHolder', 'accountNumber', 'ifsc', 'upiId'].every((field) => (current[field] || '') === (req.body[field] || ''));
   req.user.bank = req.body;
+  // Approved details stay approved only if nothing changed; anything new waits for an admin.
+  if (!(unchanged && req.user.bankStatus === 'approved')) {
+    req.user.bankStatus = 'pending';
+    req.user.bankRejectionReason = undefined;
+    req.user.bankSubmittedAt = new Date();
+  }
   await req.user.save();
-  ok(res, req.user.bank);
+  if (req.user.bankStatus === 'pending') emitTo(rooms.admins, 'bank:submitted', { driverId: String(req.user._id), name: req.user.name });
+  const message = req.user.bankStatus === 'pending' ? 'Bank details sent for approval' : undefined;
+  ok(res, { ...req.user.toObject().bank, bankStatus: req.user.bankStatus }, message);
 });
 
 api.delete('/me', { summary: 'Delete my account (anonymises personal data)', tag: 'Driver: Profile' }, async (req, res) => {
   const active = await Booking.exists({ driver: req.user._id, status: { $in: ACTIVE_STATUSES } });
   if (active) throw conflict('Finish your active bookings first', 'ACTIVE_BOOKINGS');
   await req.user.updateOne({
-    $set: { name: 'Deleted driver', phone: `deleted_${req.user._id}`, status: 'deleted', isOnline: false, deviceTokens: [] },
-    $unset: { email: 1, avatar: 1, bank: 1, address: 1 },
+    $set: { name: 'Deleted driver', phone: `deleted_${req.user._id}`, status: 'deleted', isOnline: false, deviceTokens: [], bankStatus: 'not_added' },
+    $unset: { email: 1, avatar: 1, bank: 1, address: 1, bankRejectionReason: 1 },
   });
   await revokeAllSessions('driver', req.user._id);
   ok(res, { deleted: true });
@@ -293,12 +305,22 @@ api.post('/payouts', {
   const { amount } = req.body;
   if (amount < settings.minPayoutAmount) throw badRequest(`Minimum payout is ₹${settings.minPayoutAmount}`, 'PAYOUT_TOO_LOW');
   if (!req.user.bank?.accountNumber) throw badRequest('Add your bank details first', 'BANK_MISSING');
+  if (req.user.bankStatus !== 'approved') {
+    const why = req.user.bankStatus === 'rejected'
+      ? `Your bank details were not approved: ${req.user.bankRejectionReason}. Update them to request a payout.`
+      : 'Your bank details are waiting for approval. You can request a payout once they are approved.';
+    throw forbidden(why, 'BANK_NOT_APPROVED');
+  }
   if (await Payout.exists({ driver: req.user._id, status: 'requested' })) throw conflict('You already have a pending payout', 'PAYOUT_PENDING');
   const payout = new Payout({ driver: req.user._id, amount, bankSnapshot: req.user.bank });
   await debit({ role: 'driver', ownerId: req.user._id, amount, category: 'payout', key: `payout:${payout._id}`, note: 'Payout requested' });
   await payout.save();
   emitTo(rooms.admins, 'payout:requested', { payoutId: String(payout._id), amount });
   created(res, payout, 'Payout requested');
+});
+
+api.get('/collections', { summary: 'Receipts for dues I paid at the office', tag: 'Driver: Earnings', query: pageQuery }, async (req, res) => {
+  ok(res, await paginate(CashCollection.find({ driver: req.user._id }).select('-collectedBy -balanceBefore').sort({ createdAt: -1, _id: -1 }), req.q));
 });
 
 mountNotifications(api, 'driver');

@@ -41,6 +41,7 @@ export default function Dashboard() {
       <div className="tiles">
         <Tile label="Open SOS" value={counts.openSos} to="/sos" alert={counts.openSos > 0} />
         <Tile label="KYC waiting" value={counts.pendingKyc} to="/drivers?kyc=submitted" />
+        <Tile label="Bank details waiting" value={counts.pendingBank} to="/drivers?bank=pending" />
         <Tile label="Payouts to process" value={counts.pendingPayouts} to="/payouts" />
         <Tile label="Open tickets" value={counts.openTickets} to="/tickets" />
         <Tile label="Customers" value={counts.customers.toLocaleString('en-IN')} to="/customers" />

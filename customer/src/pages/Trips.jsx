@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, LoaderCircle, Phone, ShieldAlert, Star } from 'lucide-react';
 import {
-  Badge, Empty, ErrorBox, FareLines, Field, Modal, Pager, PromptModal, Spinner, dateTime, rupees, useAction, useFetch, useList, useToast, words,
+  Badge, Empty, ErrorBox, FareLines, Field, Modal, Pager, PromptModal, Spinner, dateTime, rupees, tripType, useAction, useFetch, useList, useToast, words,
 } from '@shared/ui.jsx';
 import { assetUrl } from '@shared/api.js';
 import { MapView, toLatLng } from '@shared/map.jsx';
@@ -31,7 +31,7 @@ export function Trips() {
               : list.data.items.map((booking) => (
                 <Link key={booking._id} className="trip-row" to={`/trips/${booking._id}`}>
                   <div>
-                    <strong>{words(booking.type)}</strong> <span className="muted small">{booking.bookingNo}</span>
+                    <strong>{tripType(booking.type)}</strong> <span className="muted small">{booking.bookingNo}</span>
                     <div className="small">{booking.pickup?.address}</div>
                     <div className="muted small">{dateTime(booking.scheduledAt)}</div>
                   </div>
@@ -161,7 +161,7 @@ export function TripDetail() {
       <Link to="/trips" className="row small muted no-print" style={{ marginBottom: 8, textDecoration: 'none' }}><ArrowLeft size={15} aria-hidden /> My trips</Link>
       <div className="row-between page-title">
         <div>
-          <h1>{words(booking.type)} trip</h1>
+          <h1>{booking.type === 'roundtrip' ? 'Round trip' : `${tripType(booking.type)} trip`}</h1>
           <p>{booking.bookingNo} · {dateTime(booking.scheduledAt)}</p>
         </div>
         <Badge value={booking.status} />
@@ -206,7 +206,7 @@ export function TripDetail() {
         <section className="card stack">
           <dl className="facts">
             <div><dt>Pickup</dt><dd>{booking.pickup?.address}</dd></div>
-            {booking.drop?.address && <div><dt>Drop</dt><dd>{booking.drop.address}</dd></div>}
+            {booking.drop?.address && <div><dt>{booking.type === 'roundtrip' ? 'Destination' : 'Drop'}</dt><dd>{booking.drop.address}</dd></div>}
             <div><dt>Car</dt><dd>{booking.carSnapshot?.name}</dd></div>
             <div><dt>Payment</dt><dd>{words(booking.paymentMethod)}</dd></div>
           </dl>

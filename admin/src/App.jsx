@@ -1,8 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
-  BadgePercent, Banknote, CarFront, ChartColumn, FileText, Gauge, History, IdCard, LifeBuoy, LogOut, Map as MapIcon, MapPin, Megaphone, Menu,
-  ReceiptIndianRupee, Settings as SettingsIcon, ShieldAlert, Star, Tags, UserCog, Users, Image as ImageIcon,
+  BadgePercent, Banknote, CarFront, ChartColumn, FileText, Gauge, HandCoins, History, IdCard, LifeBuoy, LogOut, Map as MapIcon, MapPin, Megaphone, Menu,
+  Percent, ReceiptIndianRupee, Settings as SettingsIcon, ShieldAlert, Star, Tags, UserCog, Users, Image as ImageIcon,
 } from 'lucide-react';
 import { ErrorBox, Field, Spinner, useAction, useFetch, useToast } from '@shared/ui.jsx';
 import { useRealtime } from '@shared/realtime.js';
@@ -13,6 +13,8 @@ import { DriverDetail, Drivers } from './pages/Drivers.jsx';
 import { CustomerDetail, Customers } from './pages/Customers.jsx';
 import LiveMap from './pages/LiveMap.jsx';
 import { Payouts, Reports, Transactions } from './pages/Finance.jsx';
+import Cash from './pages/Cash.jsx';
+import Commission from './pages/Commission.jsx';
 import { Reviews, Sos, TicketDetail, Tickets } from './pages/Support.jsx';
 import { Banners, Broadcasts, Cities, Coupons, Pages, Pricing } from './pages/Catalog.jsx';
 import { AdminUsers, AuditLogs, Settings } from './pages/System.jsx';
@@ -22,7 +24,7 @@ const NAV = [
     { to: '/', label: 'Dashboard', icon: Gauge, perm: 'dashboard', end: true },
     { to: '/bookings', label: 'Bookings', icon: CarFront, perm: 'bookings' },
     { to: '/live', label: 'Live map', icon: MapIcon, perm: 'drivers' },
-    { to: '/drivers', label: 'Drivers', icon: IdCard, perm: 'drivers', count: 'pendingKyc' },
+    { to: '/drivers', label: 'Drivers', icon: IdCard, perm: 'drivers', count: ['pendingKyc', 'pendingBank'] },
     { to: '/customers', label: 'Customers', icon: Users, perm: 'customers' },
   ] },
   { group: 'Support', items: [
@@ -32,6 +34,8 @@ const NAV = [
   ] },
   { group: 'Finance', items: [
     { to: '/payouts', label: 'Payouts', icon: Banknote, perm: 'finance', count: 'pendingPayouts' },
+    { to: '/cash', label: 'Cash collection', icon: HandCoins, perm: 'finance' },
+    { to: '/commission', label: 'Commission', icon: Percent, perm: 'finance' },
     { to: '/transactions', label: 'Transactions', icon: ReceiptIndianRupee, perm: 'finance' },
     { to: '/reports', label: 'Revenue report', icon: ChartColumn, perm: 'finance' },
   ] },
@@ -57,7 +61,8 @@ const ROUTES = [
   ['/live', LiveMap, 'drivers'], ['/drivers', Drivers, 'drivers'], ['/drivers/:id', DriverDetail, 'drivers'],
   ['/customers', Customers, 'customers'], ['/customers/:id', CustomerDetail, 'customers'],
   ['/sos', Sos, 'support'], ['/tickets', Tickets, 'support'], ['/tickets/:id', TicketDetail, 'support'], ['/reviews', Reviews, 'bookings'],
-  ['/payouts', Payouts, 'finance'], ['/transactions', Transactions, 'finance'], ['/reports', Reports, 'finance'],
+  ['/payouts', Payouts, 'finance'], ['/cash', Cash, 'finance'], ['/commission', Commission, 'finance'],
+  ['/transactions', Transactions, 'finance'], ['/reports', Reports, 'finance'],
   ['/cities', Cities, 'pricing'], ['/pricing', Pricing, 'pricing'], ['/coupons', Coupons, 'coupons'],
   ['/banners', Banners, 'content'], ['/pages', Pages, 'content'], ['/broadcasts', Broadcasts, 'content'],
   ['/settings', Settings, 'settings'], ['/admins', AdminUsers, 'admins'], ['/audit', AuditLogs, 'audit'],
@@ -99,6 +104,7 @@ function Shell({ me }) {
     'sos:new': (alert) => { toast(`SOS on ${alert.bookingNo}`, 'bad'); counts.reload({ quiet: true }); },
     'ticket:new': () => counts.reload({ quiet: true }),
     'kyc:submitted': () => counts.reload({ quiet: true }),
+    'bank:submitted': () => counts.reload({ quiet: true }),
     'payout:requested': () => counts.reload({ quiet: true }),
   });
 
@@ -116,12 +122,15 @@ function Shell({ me }) {
             return (
               <div key={group}>
                 <div className="side-group">{group}</div>
-                {visible.map(({ to, label, icon: Icon, end, count }) => (
-                  <NavLink key={to} to={to} end={end}>
-                    <Icon size={17} aria-hidden /> {label}
-                    {count && live[count] > 0 && <span className="count">{live[count]}</span>}
-                  </NavLink>
-                ))}
+                {visible.map(({ to, label, icon: Icon, end, count }) => {
+                  const waiting = [count].flat().filter(Boolean).reduce((sum, key) => sum + (live[key] || 0), 0);
+                  return (
+                    <NavLink key={to} to={to} end={end}>
+                      <Icon size={17} aria-hidden /> {label}
+                      {waiting > 0 && <span className="count">{waiting}</span>}
+                    </NavLink>
+                  );
+                })}
               </div>
             );
           })}

@@ -21,7 +21,7 @@
 .book-layout { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 16px; align-items: start; }
 .book-side { position: sticky; top: 76px; }
 
-.types { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.types { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
 .type-card { text-align: left; background: var(--surface); border: 1.5px solid var(--line); border-radius: 10px; padding: 11px 12px; cursor: pointer; }
 .type-card:hover { border-color: var(--ink-3); }
 .type-card[aria-pressed='true'] { border-color: var(--brand); background: var(--brand-soft); }

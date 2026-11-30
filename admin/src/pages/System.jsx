@@ -6,7 +6,7 @@ import { api } from '../client.js';
 
 const GROUPS = [
   ['Money', [
-    ['commissionPercent', 'Commission (%)', 'Taken from the fare before tax'],
+    ['commissionPercent', 'Default commission (%)', 'Taken from the fare before tax. Pricing plans and drivers can have their own rate.'],
     ['taxPercent', 'Tax (%)', 'Applied after discount'],
     ['minPayoutAmount', 'Minimum payout (₹)'],
     ['driverMinWalletBalance', 'Driver dues limit (₹)', 'Negative number. Below this a driver cannot go online.'],

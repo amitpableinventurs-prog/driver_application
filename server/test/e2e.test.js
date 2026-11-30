@@ -16,11 +16,15 @@ const { connectDb } = await import('../src/config/db.js');
 const models = await import('../src/models/index.js');
 const { runScheduledTick } = await import('../src/services/bookings.js');
 const { initRealtime, closeRealtime } = await import('../src/services/realtime.js');
-const { calculateFare, isNight, splitEarnings } = await import('../src/services/fare.js');
+const {
+  calculateFare, commissionPercentFor, isNight, roadKm, splitEarnings,
+} = await import('../src/services/fare.js');
 const { registry } = await import('../src/core/api.js');
 const { buildOpenApi } = await import('../src/core/openapi.js');
 
-const { Admin, Booking, City, Coupon, Customer, Driver, PaymentOrder, Pricing, Setting, Transaction } = models;
+const {
+  Admin, Booking, CashCollection, City, Coupon, Customer, Driver, PaymentOrder, Pricing, Setting, Transaction,
+} = models;
 
 let server;
 let base;
@@ -111,12 +115,14 @@ before(async () => {
   await Admin.create([
     { name: 'Super', email: 'super@test.dev', role: 'super_admin', passwordHash },
     { name: 'Finance', email: 'finance@test.dev', role: 'finance', passwordHash },
+    { name: 'Operations', email: 'ops@test.dev', role: 'operations', passwordHash },
   ]);
   const city = await City.create({ name: 'Indore', state: 'MP' });
   cityId = String(city._id);
   await Pricing.create([
     { city: city._id, bookingType: 'hourly', baseFare: 300, includedHours: 2, extraHourRate: 100, nightCharge: 100 },
     { city: city._id, bookingType: 'oneway', baseFare: 250, includedHours: 1, includedKm: 10, perKmRate: 12, extraHourRate: 100, returnAllowance: 100 },
+    { city: city._id, bookingType: 'roundtrip', perDayRate: 1000, includedHours: 12, includedKm: 10, perKmRate: 5, extraHourRate: 100, foodAllowancePerDay: 200, nightCharge: 150 },
     { city: city._id, bookingType: 'outstation', baseFare: 200, perDayRate: 1200, foodAllowancePerDay: 300, stayAllowancePerNight: 400 },
     { city: city._id, bookingType: 'monthly', includedHours: 8, extraHourRate: 60, monthlyRate: 22000 },
   ]);
@@ -158,6 +164,24 @@ describe('fare engine', () => {
     const fare = calculateFare({ type: 'hourly', plan, settings, minutes: 120, startAt: noon, coupon, extraCharges: 40 });
     assert.deepEqual([fare.subtotal, fare.discount, fare.tax, fare.total], [300, 100, 10, 250]);
     assert.deepEqual(splitEarnings(fare, settings), { commission: 60, driverEarning: 280 });
+  });
+
+  test('round trip: day rate, then extra km and extra time, with food and a night charge', () => {
+    const day = { perDayRate: 1000, includedHours: 12, includedKm: 250, perKmRate: 5, extraHourRate: 100, foodAllowancePerDay: 200, nightCharge: 150 };
+    const inside = calculateFare({ type: 'roundtrip', plan: day, settings, minutes: 600, km: 240, startAt: noon, endAt: noon });
+    assert.deepEqual([inside.base, inside.extraDistance, inside.extraTime, inside.allowances, inside.subtotal], [1000, 0, 0, 200, 1200]);
+    // 300 km is 50 km over; 13h 10m is 1h 10m over, billed as 1h 15m
+    const late = calculateFare({ type: 'roundtrip', plan: day, settings, minutes: 790, km: 300, startAt: noon, endAt: new Date('2026-01-10T17:00:00Z') });
+    assert.deepEqual([late.extraDistance, late.extraTime, late.nightCharge], [250, 125, 150]);
+  });
+
+  test('commission rate: driver over plan over platform default', () => {
+    assert.equal(commissionPercentFor({ settings, plan: {}, driver: {} }), 20);
+    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: null }, driver: { commissionPercent: null } }), 20);
+    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: 12 }, driver: { commissionPercent: null } }), 12);
+    assert.equal(commissionPercentFor({ settings, plan: { commissionPercent: 12 }, driver: { commissionPercent: 0 } }), 0);
+    const fare = { subtotal: 1000, extraCharges: 50 };
+    assert.deepEqual(splitEarnings(fare, { commissionPercent: 15 }), { commission: 150, driverEarning: 900 });
   });
 
   test('a coupon can never push the fare below zero', () => {
@@ -590,12 +614,20 @@ describe('scheduling', () => {
     await call('POST', `/customer/bookings/${b._id}/cancel`, { token: second.token, body: { reason: 'test over' } });
   });
 
-  test('all four booking types price correctly', async () => {
+  test('every booking type prices correctly', async () => {
     const customer = await newCustomer();
     const estimate = async (extra) => expectOk(await call('POST', '/customer/estimate', { token: customer.token, body: { cityId, pickup: PICKUP, ...extra } }));
     assert.equal((await estimate({ type: 'hourly', hours: 4 })).fare.subtotal, 500);
     const oneway = await estimate({ type: 'oneway', drop: DROP });
     assert.ok(oneway.estimatedKm > 5 && oneway.estimatedKm < 12, `km was ${oneway.estimatedKm}`);
+    const roundtrip = await estimate({ type: 'roundtrip', drop: DROP });
+    assert.equal(roundtrip.estimatedKm, Math.round(oneway.estimatedKm * 20) / 10, 'a round trip is there and back');
+    assert.equal(roundtrip.estimatedMinutes, Math.ceil((roundtrip.estimatedKm / 50) * 60), 'the estimate covers the drive, not the whole day');
+    assert.equal(roundtrip.fare.subtotal, 1000 + 200 + Math.round((roundtrip.estimatedKm - 10) * 5));
+    const tooFar = await call('POST', '/customer/estimate', {
+      token: customer.token, body: { cityId, pickup: PICKUP, type: 'roundtrip', drop: { address: 'Connaught Place, Delhi', lat: 28.6315, lng: 77.2167 } },
+    });
+    assert.equal(tooFar.code, 'ROUND_TRIP_TOO_LONG');
     const outstation = await estimate({ type: 'outstation', drop: DROP, days: 3 });
     assert.equal(outstation.fare.subtotal, 200 + 3 * 1200 + 3 * 300 + 2 * 400);
     const monthly = await estimate({ type: 'monthly', hoursPerDay: 10, scheduledAt: new Date(Date.now() + 86400000).toISOString() });
@@ -612,6 +644,8 @@ describe('payouts', () => {
     assert.equal((await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 500 } })).code, 'BANK_MISSING');
     expectOk(await call('PATCH', '/driver/me/bank', { token: driver.token, body: { accountHolder: 'Ravi', accountNumber: '123456789012', ifsc: 'HDFC0001234' } }));
     assert.equal((await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 50 } })).code, 'PAYOUT_TOO_LOW');
+    assert.equal((await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 600 } })).code, 'BANK_NOT_APPROVED');
+    expectOk(await call('POST', `/admin/drivers/${driver.id}/bank`, { token, body: { decision: 'approved' } }));
     assert.equal((await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 5000 } })).code, 'INSUFFICIENT_BALANCE');
     assert.equal(await walletOf(Driver, driver.id), 1000);
 
@@ -627,6 +661,236 @@ describe('payouts', () => {
     expectOk(await call('POST', `/admin/payouts/${second._id}/mark-paid`, { token, body: { reference: 'UTR124' } }));
     assert.equal((await call('POST', `/admin/payouts/${second._id}/reject`, { token, body: { note: 'too late' } })).code, 'PAYOUT_PROCESSED');
     assert.equal(await walletOf(Driver, driver.id), 700);
+  });
+});
+
+const BANK = { accountHolder: 'Ravi Kumar', accountNumber: '123456789012', ifsc: 'HDFC0001234' };
+
+describe('bank approval', () => {
+  test('new or changed bank details wait for an admin before any payout', async () => {
+    const token = await adminLogin();
+    const driver = await newDriver({ online: false });
+    await Driver.updateOne({ _id: driver.id }, { walletBalance: 2000 });
+    const decide = (body) => call('POST', `/admin/drivers/${driver.id}/bank`, { token, body });
+    const status = async () => (await Driver.findById(driver.id)).bankStatus;
+
+    assert.equal(await status(), 'not_added');
+    assert.equal((await decide({ decision: 'approved' })).code, 'BANK_MISSING');
+
+    const saved = await call('PATCH', '/driver/me/bank', { token: driver.token, body: BANK });
+    assert.equal(expectOk(saved).bankStatus, 'pending');
+    assert.equal(saved.json.message, 'Bank details sent for approval');
+    const queue = expectOk(await call('GET', '/admin/drivers?bankStatus=pending', { token }));
+    assert.ok(queue.items.some((item) => item._id === driver.id));
+    assert.ok(expectOk(await call('GET', '/admin/dashboard', { token })).counts.pendingBank >= 1);
+
+    assert.equal((await decide({ decision: 'rejected' })).status, 400, 'a rejection needs a reason');
+    expectOk(await decide({ decision: 'rejected', reason: 'Name does not match the account' }));
+    const blocked = await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 500 } });
+    assert.equal(blocked.code, 'BANK_NOT_APPROVED');
+    assert.match(blocked.json.error.message, /Name does not match/);
+
+    expectOk(await call('PATCH', '/driver/me/bank', { token: driver.token, body: { ...BANK, accountHolder: 'Ravi K' } }));
+    assert.equal(await status(), 'pending', 'updating after a rejection goes back for review');
+    expectOk(await decide({ decision: 'approved' }));
+    assert.equal((await decide({ decision: 'approved' })).code, 'BANK_ALREADY_REVIEWED');
+
+    const me = expectOk(await call('GET', '/driver/me', { token: driver.token }));
+    assert.equal(me.bankStatus, 'approved');
+    assert.equal(me.bankRejectionReason, undefined);
+
+    // Saving the same details again keeps the approval; changing the account number does not.
+    expectOk(await call('PATCH', '/driver/me/bank', { token: driver.token, body: { ...BANK, accountHolder: 'Ravi K' } }));
+    assert.equal(await status(), 'approved');
+    expectOk(await call('POST', '/driver/payouts', { token: driver.token, body: { amount: 500 } }), 201);
+    expectOk(await call('PATCH', '/driver/me/bank', { token: driver.token, body: { ...BANK, accountNumber: '999988887777' } }));
+    assert.equal(await status(), 'pending');
+
+    const logs = expectOk(await call('GET', '/admin/audit-logs?action=bank_approved', { token }));
+    assert.ok(logs.items.some((log) => log.entityId === driver.id && log.meta.account === '****9012'), 'the audit log keeps only the last digits');
+  });
+
+  test('only admins with the drivers permission can review bank details', async () => {
+    const driver = await newDriver({ online: false });
+    expectOk(await call('PATCH', '/driver/me/bank', { token: driver.token, body: BANK }));
+    const finance = await adminLogin('finance@test.dev');
+    assert.equal((await call('POST', `/admin/drivers/${driver.id}/bank`, { token: finance, body: { decision: 'approved' } })).status, 403);
+    const operations = await adminLogin('ops@test.dev');
+    expectOk(await call('POST', `/admin/drivers/${driver.id}/bank`, { token: operations, body: { decision: 'approved' } }));
+  });
+});
+
+describe('commission', () => {
+  const hourlyPlan = () => Pricing.findOne({ city: cityId, bookingType: 'hourly' });
+
+  /** 3 hour cash trip: subtotal 400, total 420. */
+  async function finishedTrip(customer, driver) {
+    const booking = await startedTrip(customer, driver);
+    await Booking.updateOne({ _id: booking._id }, { startedAt: new Date(Date.now() - 3 * 3600000) });
+    return expectOk(await call('POST', `/driver/bookings/${booking._id}/end`, { token: driver.token, body: {} }));
+  }
+
+  test("a pricing plan's rate replaces the platform default", async () => {
+    const token = await adminLogin();
+    const plan = await hourlyPlan();
+    expectOk(await call('PATCH', `/admin/pricing/${plan._id}`, { token, body: { commissionPercent: 10 } }));
+    try {
+      const done = await finishedTrip(await newCustomer(), await newDriver());
+      assert.equal(done.fareFinal.subtotal, 400);
+      assert.equal(done.commissionPercent, 10);
+      assert.equal(done.driverEarning, 360);
+      const rules = expectOk(await call('GET', '/admin/commission', { token }));
+      assert.equal(rules.defaultPercent, 20);
+      assert.ok(rules.plans.some((item) => item._id === String(plan._id) && item.commissionPercent === 10));
+    } finally {
+      expectOk(await call('PATCH', `/admin/pricing/${plan._id}`, { token, body: { commissionPercent: null } }));
+    }
+    assert.equal((await hourlyPlan()).commissionPercent, null);
+  });
+
+  test("a driver's own rate wins, shows in the offer and is fixed when the driver accepts", async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const plan = await hourlyPlan();
+    await Pricing.updateOne({ _id: plan._id }, { commissionPercent: 10 });
+    try {
+      const driver = await newDriver();
+      const setRate = (commissionPercent) => call('PATCH', `/admin/drivers/${driver.id}/commission`, { token: finance, body: { commissionPercent } });
+      assert.equal((await setRate(150)).status, 400);
+      expectOk(await setRate(5));
+
+      // A pickup of its own, so this booking is the nearest open one in the driver's list.
+      const NEARBY = { address: 'Palasia, Indore', lat: 22.7244, lng: 75.8839 };
+      expectOk(await call('POST', '/driver/location', { token: driver.token, body: { lat: NEARBY.lat, lng: NEARBY.lng } }));
+      const customer = await newCustomer();
+      const booking = await book(customer, { pickup: NEARBY });
+      assert.equal(booking.commissionPercent, undefined, 'customers never see the rate');
+      const offers = expectOk(await call('GET', '/driver/bookings/available', { token: driver.token }));
+      const offer = offers.find((item) => item._id === booking._id);
+      assert.equal(offer.driverEarning, booking.fareEstimate.subtotal - Math.round(booking.fareEstimate.subtotal * 0.05));
+
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/accept`, { token: driver.token }));
+      assert.equal((await Booking.findById(booking._id)).commissionPercent, 5);
+      expectOk(await setRate(30)); // a change after accepting does not touch this trip
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/arrived`, { token: driver.token }));
+      expectOk(await call('POST', `/driver/bookings/${booking._id}/start`, { token: driver.token, body: { otp: booking.startOtp } }));
+      await Booking.updateOne({ _id: booking._id }, { startedAt: new Date(Date.now() - 3 * 3600000) });
+      const done = expectOk(await call('POST', `/driver/bookings/${booking._id}/end`, { token: driver.token, body: {} }));
+      assert.deepEqual([done.commissionPercent, done.driverEarning], [5, 380]);
+      assert.equal(await walletOf(Driver, driver.id), -40, 'holds 420 cash, earned 380');
+
+      expectOk(await setRate(null));
+      assert.equal((await Driver.findById(driver.id)).commissionPercent, null);
+      const report = expectOk(await call('GET', '/admin/reports/commission', { token: finance }));
+      assert.ok(report.byRate.some((row) => row.percent === 5 && row.trips >= 1));
+      assert.ok(report.byType.some((row) => row.type === 'hourly'));
+      assert.ok(report.totals.commission > 0);
+    } finally {
+      await Pricing.updateOne({ _id: plan._id }, { commissionPercent: null });
+    }
+  });
+
+  test('a driver backing out resets the estimate to the plan rate', async () => {
+    const driver = await newDriver();
+    await Driver.updateOne({ _id: driver.id }, { commissionPercent: 0 });
+    const customer = await newCustomer();
+    const booking = await book(customer);
+    expectOk(await call('POST', `/driver/bookings/${booking._id}/accept`, { token: driver.token }));
+    assert.equal((await Booking.findById(booking._id)).commission, 0);
+    expectOk(await call('POST', `/driver/bookings/${booking._id}/cancel`, { token: driver.token, body: { reason: 'car trouble' } }));
+    const reopened = await Booking.findById(booking._id);
+    assert.equal(reopened.commissionPercent, undefined);
+    assert.equal(reopened.commission, Math.round(reopened.fareEstimate.subtotal * 0.2));
+    await call('POST', `/customer/bookings/${booking._id}/cancel`, { token: customer.token, body: { reason: 'test over' } });
+  });
+});
+
+describe('cash collection', () => {
+  test('dues collected at the office are capped, receipted and credited once', async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const driver = await newDriver();
+    const booking = await startedTrip(await newCustomer(), driver);
+    await Booking.updateOne({ _id: booking._id }, { startedAt: new Date(Date.now() - 3 * 3600000) });
+    expectOk(await call('POST', `/driver/bookings/${booking._id}/end`, { token: driver.token, body: {} }));
+    assert.equal(await walletOf(Driver, driver.id), -100, 'holds 420 cash, earned 320');
+
+    const record = (body) => call('POST', '/admin/cash/collections', { token: finance, body: { driverId: driver.id, ...body } });
+    const over = await record({ amount: 150, method: 'cash' });
+    assert.equal(over.code, 'AMOUNT_EXCEEDS_DUES');
+    assert.equal(over.json.error.details.dues, 100);
+    assert.equal((await record({ amount: 60, method: 'upi' })).code, 'REFERENCE_REQUIRED');
+
+    const first = expectOk(await record({ amount: 60, method: 'cash', note: 'Paid at Indore office' }), 201);
+    assert.match(first.receiptNo, /^RC\d+$/);
+    assert.deepEqual([first.balanceBefore, first.balanceAfter], [-100, -40]);
+    assert.equal(await walletOf(Driver, driver.id), -40);
+    const entry = await Transaction.findOne({ idempotencyKey: `collection:${first._id}` });
+    assert.equal(entry.category, 'dues_payment');
+    assert.match(entry.note, new RegExp(first.receiptNo));
+
+    const owing = expectOk(await call('GET', `/admin/cash/drivers?search=${driver.phone}`, { token: finance }));
+    assert.equal(owing.items[0].dues, 40);
+    assert.equal(owing.items[0].last30Days.trips, 1);
+    assert.equal(owing.items[0].last30Days.cashCollected, 420);
+    assert.equal(owing.items[0].lastCollection.receiptNo, first.receiptNo);
+
+    const second = expectOk(await record({ amount: 40, method: 'upi', reference: 'UPI12345678' }), 201);
+    assert.notEqual(second.receiptNo, first.receiptNo);
+    assert.equal(await walletOf(Driver, driver.id), 0);
+    assert.equal((await record({ amount: 10, method: 'cash' })).code, 'NO_DUES');
+
+    const history = expectOk(await call('GET', `/admin/cash/collections?driverId=${driver.id}`, { token: finance }));
+    assert.equal(history.total, 2);
+    assert.equal(history.totalAmount, 100);
+    const receipts = expectOk(await call('GET', '/driver/collections', { token: driver.token }));
+    assert.deepEqual(receipts.items.map((item) => item.receiptNo), [second.receiptNo, first.receiptNo]);
+    assert.equal(receipts.items[0].collectedBy, undefined);
+
+    const summary = expectOk(await call('GET', '/admin/cash/summary', { token: finance }));
+    assert.ok(summary.cashTrips.cashCollected >= 420);
+    assert.ok(summary.received.desk.amount >= 100);
+    assert.ok(summary.received.desk.byMethod.upi >= 40);
+    assert.equal(await CashCollection.countDocuments({ driver: driver.id }), 2);
+  });
+
+  test('clearing dues lets a blocked driver go online again', async () => {
+    const finance = await adminLogin('finance@test.dev');
+    const driver = await newDriver({ online: false });
+    await Driver.updateOne({ _id: driver.id }, { walletBalance: -650 });
+    const goOnline = () => call('POST', '/driver/status', { token: driver.token, body: { online: true, lat: PICKUP.lat, lng: PICKUP.lng } });
+    assert.equal((await goOnline()).code, 'DRIVER_DUES_PENDING');
+    const blocked = expectOk(await call('GET', '/admin/cash/drivers?scope=blocked', { token: finance }));
+    assert.ok(blocked.items.some((item) => item._id === driver.id && item.blocked));
+    expectOk(await call('POST', '/admin/cash/collections', { token: finance, body: { driverId: driver.id, amount: 200, method: 'bank_transfer', reference: 'UTR998877' } }), 201);
+    expectOk(await goOnline());
+  });
+
+  test('only finance can record collections', async () => {
+    const operations = await adminLogin('ops@test.dev');
+    const driver = await newDriver({ online: false });
+    const result = await call('POST', '/admin/cash/collections', { token: operations, body: { driverId: driver.id, amount: 10, method: 'cash' } });
+    assert.equal(result.status, 403);
+  });
+});
+
+describe('round trip', () => {
+  test('bills the day rate, the distance there and back, and the hours over the day', async () => {
+    const customer = await newCustomer();
+    const driver = await newDriver();
+    const booking = await startedTrip(customer, driver, { type: 'roundtrip', drop: DROP, hours: undefined });
+    assert.equal(booking.type, 'roundtrip');
+    assert.equal(new Date(booking.plannedEndAt) - new Date(booking.scheduledAt), 12 * 3600000, "the driver's day is blocked for the hours the day rate covers");
+    await Booking.updateOne({ _id: booking._id }, { startedAt: new Date(Date.now() - (13 * 60 + 10) * 60000) });
+    const done = expectOk(await call('POST', `/driver/bookings/${booking._id}/end`, {
+      token: driver.token, body: { lat: PICKUP.lat, lng: PICKUP.lng, extraCharges: 120 },
+    }));
+    const km = Math.round((roadKm(PICKUP, DROP) * 2) * 10) / 10;
+    assert.equal(done.estimatedKm, km);
+    assert.equal(done.fareFinal.base, 1000);
+    assert.equal(done.fareFinal.allowances, 200);
+    assert.equal(done.fareFinal.extraDistance, Math.round(Math.max(0, km - 10) * 5));
+    assert.equal(done.fareFinal.extraTime, 125, '1h 10m over the 12 hours, billed as 1h 15m');
+    assert.equal(done.fareFinal.extraCharges, 120);
+    assert.equal(done.amountToCollect, done.fareFinal.total);
   });
 });
 
@@ -683,7 +947,11 @@ describe('admin operations', () => {
     const csv = await call('GET', '/admin/bookings/export', { token });
     assert.equal(csv.status, 200);
     assert.match(csv.text, /^Booking,Created/);
-    for (const path of ['customers', 'drivers', 'drivers/live', 'bookings', 'transactions', 'payouts', 'tickets', 'sos', 'reviews', 'cities', 'pricing', 'coupons', 'banners', 'pages', 'broadcasts', 'admins', 'roles', 'audit-logs', 'settings']) {
+    for (const path of [
+      'customers', 'drivers', 'drivers/live', 'bookings', 'transactions', 'payouts', 'tickets', 'sos', 'reviews', 'cities', 'pricing', 'coupons',
+      'banners', 'pages', 'broadcasts', 'admins', 'roles', 'audit-logs', 'settings',
+      'cash/summary', 'cash/drivers', 'cash/collections', 'commission', 'reports/commission',
+    ]) {
       expectOk(await call('GET', `/admin/${path}`, { token }));
     }
     const search = expectOk(await call('GET', '/admin/bookings?search=(((', { token }));

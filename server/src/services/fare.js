@@ -1,6 +1,8 @@
 const ROAD_FACTOR = 1.3;
 const AVG_CITY_KMPH = 30;
+export const AVG_HIGHWAY_KMPH = 50;
 const WORKING_DAYS_PER_MONTH = 26;
+const NIGHT_CHARGED_TYPES = ['hourly', 'oneway', 'roundtrip'];
 
 export function haversineKm(a, b) {
   const rad = (deg) => (deg * Math.PI) / 180;
@@ -12,7 +14,7 @@ export function haversineKm(a, b) {
 
 /** Straight-line distance scaled to approximate road distance. */
 export const roadKm = (a, b) => Math.round(haversineKm(a, b) * ROAD_FACTOR * 10) / 10;
-export const travelMinutes = (km) => Math.ceil((km / AVG_CITY_KMPH) * 60);
+export const travelMinutes = (km, kmph = AVG_CITY_KMPH) => Math.ceil((km / kmph) * 60);
 
 export function hourInZone(date, timeZone) {
   const hour = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone }).format(date);
@@ -50,6 +52,13 @@ export function calculateFare({ type, plan, settings, minutes = 0, km = 0, days 
     fare.extraDistance = Math.round(Math.max(0, km - plan.includedKm) * plan.perKmRate);
     fare.extraTime = Math.round((extraMinutes / 60) * plan.extraHourRate);
     fare.allowances = plan.returnAllowance;
+  } else if (type === 'roundtrip') {
+    // Out of town and back the same day: the day rate covers the included hours and km, both ways.
+    const extraMinutes = Math.ceil(Math.max(0, minutes - includedMinutes) / 15) * 15;
+    fare.base = plan.perDayRate;
+    fare.extraDistance = Math.round(Math.max(0, km - plan.includedKm) * plan.perKmRate);
+    fare.extraTime = Math.round((extraMinutes / 60) * plan.extraHourRate);
+    fare.allowances = plan.foodAllowancePerDay;
   } else if (type === 'outstation') {
     fare.base = plan.baseFare + days * plan.perDayRate;
     fare.allowances = days * plan.foodAllowancePerDay + Math.max(0, days - 1) * plan.stayAllowancePerNight;
@@ -58,7 +67,7 @@ export function calculateFare({ type, plan, settings, minutes = 0, km = 0, days 
     fare.extraTime = Math.round(Math.max(0, hoursPerDay - plan.includedHours) * plan.extraHourRate * WORKING_DAYS_PER_MONTH);
   }
 
-  if ((type === 'hourly' || type === 'oneway') && (isNight(startAt, settings) || (endAt && isNight(endAt, settings)))) {
+  if (NIGHT_CHARGED_TYPES.includes(type) && (isNight(startAt, settings) || (endAt && isNight(endAt, settings)))) {
     fare.nightCharge = plan.nightCharge;
   }
 
@@ -68,8 +77,17 @@ export function calculateFare({ type, plan, settings, minutes = 0, km = 0, days 
   return { ...fare, subtotal, discount, tax, extraCharges, total: subtotal - discount + tax + extraCharges };
 }
 
+const isRate = (value) => typeof value === 'number' && Number.isFinite(value);
+
+/** Commission rate for a trip: the driver's own rate wins, then the pricing plan's, then the platform default. */
+export function commissionPercentFor({ settings, plan, driver }) {
+  if (isRate(driver?.commissionPercent)) return driver.commissionPercent;
+  if (isRate(plan?.commissionPercent)) return plan.commissionPercent;
+  return settings.commissionPercent;
+}
+
 /** The platform funds coupons and keeps tax; the driver is paid on the pre-discount fare plus pass-through extras. */
-export function splitEarnings(fare, settings) {
-  const commission = Math.round((fare.subtotal * settings.commissionPercent) / 100);
+export function splitEarnings(fare, { commissionPercent }) {
+  const commission = Math.round((fare.subtotal * commissionPercent) / 100);
   return { commission, driverEarning: fare.subtotal - commission + fare.extraCharges };
 }

@@ -4,8 +4,11 @@ import { revokeAllSessions } from '../core/auth.js';
 import { badRequest, conflict, notFound } from '../core/errors.js';
 import { searchQuery } from '../core/schemas.js';
 import { privatePathFor } from '../core/upload.js';
-import { ACTIVE_STATUSES, Booking, Car, Customer, Driver, REQUIRED_DOCUMENTS, Transaction } from '../models/index.js';
+import {
+  ACTIVE_STATUSES, BANK_STATUSES, Booking, Car, Customer, Driver, REQUIRED_DOCUMENTS, Transaction,
+} from '../models/index.js';
 import { notify } from '../services/notify.js';
+import { getSettings } from '../services/settings.js';
 import { credit, debit } from '../services/wallet.js';
 import { audit } from './admin-helpers.js';
 
@@ -98,12 +101,14 @@ api.get('/drivers', {
   query: searchQuery.extend({
     status: z.enum(['active', 'suspended', 'deleted']).optional(),
     kycStatus: z.enum(['not_submitted', 'submitted', 'approved', 'rejected']).optional(),
+    bankStatus: z.enum(BANK_STATUSES).optional(),
     online: z.enum(['true', 'false']).optional(),
   }),
 }, async (req, res) => {
   const filter = nameOrPhone(req.q.search);
   if (req.q.status) filter.status = req.q.status;
   if (req.q.kycStatus) filter.kycStatus = req.q.kycStatus;
+  if (req.q.bankStatus) filter.bankStatus = req.q.bankStatus;
   if (req.q.online) filter.isOnline = req.q.online === 'true';
   ok(res, await paginate(Driver.find(filter).select('-deviceTokens -documents -bank').populate('city', 'name').sort({ createdAt: -1 }), req.q));
 });
@@ -111,11 +116,19 @@ api.get('/drivers', {
 api.get('/drivers/:id', { summary: 'Driver detail with documents and recent trips', tag: DRIVERS, perm: 'drivers' }, async (req, res) => {
   const driver = await Driver.findById(req.params.id).select('-deviceTokens').populate('city', 'name');
   if (!driver) throw notFound('Driver not found');
-  const [bookings, transactions] = await Promise.all([
+  const [bookings, transactions, settings] = await Promise.all([
     Booking.find({ driver: driver._id }).sort({ createdAt: -1 }).limit(20).select('-startOtp').populate('customer', 'name phone'),
     Transaction.find({ ownerRole: 'driver', owner: driver._id }).sort({ createdAt: -1 }).limit(20),
+    getSettings(),
   ]);
-  ok(res, { driver, bookings, transactions, requiredDocuments: REQUIRED_DOCUMENTS });
+  ok(res, {
+    driver,
+    bookings,
+    transactions,
+    requiredDocuments: REQUIRED_DOCUMENTS,
+    defaultCommissionPercent: settings.commissionPercent,
+    duesLimit: settings.driverMinWalletBalance,
+  });
 });
 
 api.patch('/drivers/:id/status', {
@@ -191,6 +204,61 @@ api.post('/drivers/:id/kyc', {
     type: 'kyc',
   });
   ok(res, { kycStatus: driver.kycStatus });
+});
+
+const maskAccount = (number = '') => `****${number.slice(-4)}`;
+
+api.post('/drivers/:id/bank', {
+  summary: 'Approve or reject the payout bank details',
+  tag: DRIVERS,
+  perm: 'drivers',
+  body: z.object({ decision: z.enum(['approved', 'rejected']), reason: z.string().trim().max(300).optional() }),
+}, async (req, res) => {
+  const { decision, reason } = req.body;
+  if (decision === 'rejected' && !reason) throw badRequest('Give a reason for rejecting the bank details');
+  const driver = await Driver.findOne({ _id: req.params.id, status: { $ne: 'deleted' } });
+  if (!driver) throw notFound('Driver not found');
+  if (!driver.bank?.accountNumber) throw badRequest('This driver has not added bank details', 'BANK_MISSING');
+  if (driver.bankStatus === decision) throw conflict(`These bank details are already ${decision}`, 'BANK_ALREADY_REVIEWED');
+  driver.bankStatus = decision;
+  driver.bankRejectionReason = decision === 'rejected' ? reason : undefined;
+  driver.bankReviewedAt = new Date();
+  await driver.save();
+  await audit(req, `bank_${decision}`, 'driver', driver._id, { account: maskAccount(driver.bank.accountNumber), ifsc: driver.bank.ifsc, reason });
+  await notify('driver', driver._id, {
+    title: decision === 'approved' ? 'Bank details approved' : 'Bank details not approved',
+    body: decision === 'approved'
+      ? `Payouts will go to account ${maskAccount(driver.bank.accountNumber)}.`
+      : `Reason: ${reason}. Please update your bank details.`,
+    type: 'payment',
+  });
+  ok(res, { bankStatus: driver.bankStatus, bankRejectionReason: driver.bankRejectionReason, bankReviewedAt: driver.bankReviewedAt });
+});
+
+api.patch('/drivers/:id/commission', {
+  summary: 'Set or clear a custom commission rate for one driver',
+  tag: DRIVERS,
+  perm: 'finance',
+  body: z.object({ commissionPercent: z.number().min(0).max(100).nullable() }),
+}, async (req, res) => {
+  const { commissionPercent } = req.body;
+  const driver = await Driver.findOneAndUpdate(
+    { _id: req.params.id, status: { $ne: 'deleted' } },
+    { commissionPercent },
+    { returnDocument: 'before' },
+  );
+  if (!driver) throw notFound('Driver not found');
+  await audit(req, 'set_commission', 'driver', driver._id, { from: driver.commissionPercent, to: commissionPercent });
+  if (driver.commissionPercent !== commissionPercent) {
+    await notify('driver', driver._id, {
+      title: 'Commission rate updated',
+      body: commissionPercent === null
+        ? 'Your trips now use the standard commission rate.'
+        : `Your commission is now ${commissionPercent}% on trips you accept from now on.`,
+      type: 'payment',
+    });
+  }
+  ok(res, { commissionPercent });
 });
 
 api.post('/drivers/:id/wallet', { summary: 'Credit or debit a driver wallet', tag: DRIVERS, perm: 'finance', body: walletBody }, async (req, res) => {

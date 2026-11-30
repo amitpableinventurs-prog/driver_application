@@ -15,10 +15,12 @@ import { connectDb } from '../src/config/db.js';
 import { env } from '../src/config/env.js';
 import { privatePathFor } from '../src/core/upload.js';
 import {
-  Address, Admin, AuditLog, Banner, Booking, Broadcast, Car, City, Coupon, Customer, Driver, Notification,
+  Address, Admin, AuditLog, Banner, Booking, Broadcast, Car, CashCollection, City, Counter, Coupon, Customer, Driver, Notification,
   PaymentOrder, Payout, Pricing, Review, SosAlert, Ticket, Transaction, nextSequence,
 } from '../src/models/index.js';
-import { calculateFare, roadKm, splitEarnings, travelMinutes } from '../src/services/fare.js';
+import {
+  AVG_HIGHWAY_KMPH, calculateFare, roadKm, splitEarnings, travelMinutes,
+} from '../src/services/fare.js';
 import { getSettings } from '../src/services/settings.js';
 
 if (env.isProd) throw new Error('Demo data must not be seeded in production');
@@ -187,7 +189,7 @@ const couponUse = new Map(); // `${couponId}:${customerId}` and couponId -> coun
 
 const out = {
   customers: [], cars: [], addresses: [], drivers: [], bookings: [], transactions: [], orders: [], payouts: [],
-  reviews: [], tickets: [], sos: [], notifications: [], broadcasts: [], audits: [], banners: [],
+  collections: [], reviews: [], tickets: [], sos: [], notifications: [], broadcasts: [], audits: [], banners: [],
 };
 
 /* ------------------------------ ledger ------------------------------ */
@@ -316,6 +318,10 @@ DRIVER_DATA.forEach(([name, cityIndex, kycStatus], index) => {
   };
   if (kycStatus !== 'not_submitted') {
     driver.bank = { accountHolder: name, accountNumber: `50100${String(23456700 + index * 4391)}`, ifsc: pick(['HDFC0000404', 'SBIN0030015', 'ICIC0000041', 'UTIB0000043']), upiId: `${name.split(' ')[0].toLowerCase()}${index}@upi` };
+    // Approved drivers had their account checked soon after joining; newer sign-ups wait in the review queue.
+    driver.bankStatus = approved ? 'approved' : 'pending';
+    driver.bankSubmittedAt = new Date(joined + HOUR);
+    if (approved) driver.bankReviewedAt = new Date(joined + DAY);
     const types = approved && index % 2 === 0 ? ['driving_license', 'aadhaar', 'photo', 'pan', 'police_verification'] : ['driving_license', 'aadhaar', 'photo'];
     driver.documents = types.map((type) => kycDocument(type, index, approved ? 'approved' : 'pending', joined + HOUR));
   }
@@ -358,8 +364,16 @@ function draftBooking({ customer, type, createdAt, scheduledAt, pickup, drop, ho
   const car = customer.cars[int(0, customer.cars.length - 1)];
   const instant = !scheduledAt;
   const startAt = scheduledAt || createdAt;
-  const km = drop ? roadKm(pickup, drop) : 0;
-  const minutes = { hourly: (hours || 0) * 60, oneway: travelMinutes(km), outstation: (days || 0) * 1440, monthly: 30 * 1440 }[type];
+  const km = !drop ? 0 : type === 'roundtrip' ? Math.round(roadKm(pickup, drop) * 20) / 10 : roadKm(pickup, drop);
+  const minutes = {
+    hourly: (hours || 0) * 60,
+    oneway: travelMinutes(km),
+    roundtrip: travelMinutes(km, AVG_HIGHWAY_KMPH),
+    outstation: (days || 0) * 1440,
+    monthly: 30 * 1440,
+  }[type];
+  // A round trip blocks the driver for the hours the day rate covers, as createBooking() does.
+  const blockMinutes = type === 'roundtrip' ? Math.max((plan?.includedHours || 0) * 60, minutes) : minutes;
   const fareArgs = { type, plan, settings, minutes, km, days: type === 'monthly' ? 30 : days || 1, hoursPerDay: hoursPerDay || 0, startAt: new Date(startAt) };
   const coupon = withCoupon ? chooseCoupon(customer, calculateFare(fareArgs).subtotal, type, createdAt) : null;
   const fare = calculateFare({ ...fareArgs, coupon });
@@ -369,7 +383,7 @@ function draftBooking({ customer, type, createdAt, scheduledAt, pickup, drop, ho
     _id: oid(), customer: customer._id, city: city._id, car: car._id,
     carSnapshot: { name: car.name, registrationNumber: car.registrationNumber, transmission: car.transmission, category: car.category, fuel: car.fuel },
     type, pickup: point(pickup), drop: drop ? point(drop) : undefined, isInstant: instant,
-    scheduledAt: new Date(startAt), plannedEndAt: new Date(startAt + minutes * MIN),
+    scheduledAt: new Date(startAt), plannedEndAt: new Date(startAt + blockMinutes * MIN),
     hours, days: type === 'outstation' ? days : undefined, hoursPerDay, estimatedKm: km, notes,
     status: firstStatus, statusHistory: [{ status: firstStatus, at: new Date(createdAt), by: 'customer' }],
     dispatchAt: new Date(dispatchAt),
@@ -404,6 +418,7 @@ function assign(booking, driver, at, by = 'driver') {
   booking.driver = driver._id;
   booking.ref.driver = driver;
   booking.acceptedAt = new Date(at);
+  booking.commissionPercent = settings.commissionPercent;
   booking.notifiedDrivers = [driver._id];
   booking.status = 'accepted';
   history(booking, 'accepted', at, by);
@@ -475,12 +490,35 @@ function settleTrip(booking, driver, customer, endedAt) {
   if (driver === driverFor('dues')) return;
   if (balanceOf(driver._id) >= 1500 && chance(0.6)) requestPayout(driver, paidAt + int(1, 5) * HOUR);
   if (balanceOf(driver._id) < -300) {
-    // Cash commission has built up: the driver clears the dues online to stay eligible for bookings.
+    // Cash commission has built up: the driver clears the dues online or at the office to stay eligible for bookings.
     const amount = -balanceOf(driver._id);
     const at = Math.min(paidAt + int(1, 6) * HOUR, NOW - 30 * MIN);
-    const order = paymentOrder('driver', driver._id, 'driver_dues', amount, at);
-    move('driver', driver._id, 'credit', amount, 'dues_payment', `order:${order._id}`, at, { note: 'Dues payment' });
+    if (chance(0.5)) {
+      deskCollection(driver, amount, at);
+    } else {
+      const order = paymentOrder('driver', driver._id, 'driver_dues', amount, at);
+      move('driver', driver._id, 'credit', amount, 'dues_payment', `order:${order._id}`, at, { note: 'Dues payment' });
+    }
   }
+}
+
+const METHOD_LABELS = { cash: 'cash', upi: 'UPI', bank_transfer: 'bank transfer' };
+let receiptSeq = 0;
+
+/** Same shape and ledger key as services/cash.js: dues handed over at the office, with a receipt. */
+function deskCollection(driver, amount, at) {
+  const method = weighted([['cash', 60], ['upi', 30], ['bank_transfer', 10]]);
+  receiptSeq += 1;
+  const collection = {
+    _id: oid(), receiptNo: `RC${100000 + receiptSeq}`, driver: driver._id, amount, method,
+    reference: method === 'cash' ? undefined : `${method === 'upi' ? 'UPI' : 'UTR'}${int(100000, 999999)}${int(100000, 999999)}`,
+    balanceBefore: balanceOf(driver._id), collectedBy: admins.finance._id, collectedByName: admins.finance.name,
+    createdAt: new Date(at), updatedAt: new Date(at),
+  };
+  move('driver', driver._id, 'credit', amount, 'dues_payment', `collection:${collection._id}`, at, { note: `Receipt ${collection.receiptNo}, paid by ${METHOD_LABELS[method]}` });
+  collection.balanceAfter = balanceOf(driver._id);
+  out.collections.push(collection);
+  out.audits.push({ admin: admins.finance, action: 'record_collection', entity: 'driver', entityId: driver._id, meta: { receiptNo: collection.receiptNo, amount, method }, at });
 }
 
 function review(booking, fromRole, rating, comment, at) {
@@ -493,13 +531,15 @@ function review(booking, fromRole, rating, comment, at) {
 function historicBooking(createdAt) {
   const customer = pick(out.customers.filter((candidate) => candidate.createdAt.getTime() < createdAt));
   const city = cities[customer.cityIndex];
-  const type = weighted([['hourly', 50], ['oneway', 35], ['outstation', 15]]);
+  let type = weighted([['hourly', 45], ['oneway', 32], ['roundtrip', 10], ['outstation', 13]]);
+  if (!plans.has(`${city._id}:${type}`)) type = 'hourly'; // a database seeded before round trips existed
   const pickup = jitter(pick(city.places));
   const shape = { customer, type, createdAt, pickup, withCoupon: chance(0.25), paymentMethod: weighted([['cash', 50], ['wallet', 25], ['online', 25]]) };
   if (type === 'hourly') shape.hours = weighted([[2, 40], [3, 25], [4, 20], [6, 10], [8, 5]]);
   if (type === 'oneway') shape.drop = jitter(pick(city.places.filter((place) => place.address !== pickup.address)));
   if (type === 'outstation') { shape.drop = pick(city.outstation); shape.days = weighted([[1, 45], [2, 40], [3, 15]]); }
-  if (type === 'outstation' || chance(0.3)) {
+  if (type === 'roundtrip') shape.drop = pick(city.outstation);
+  if (type === 'outstation' || type === 'roundtrip' || chance(0.3)) {
     const scheduledAt = createdAt + int(3, 30) * HOUR;
     if (scheduledAt < NOW - 3 * HOUR) shape.scheduledAt = scheduledAt; // history must not reach into the future
   }
@@ -517,6 +557,7 @@ function historicBooking(createdAt) {
   const minutes = {
     hourly: () => booking.hours * 60 + int(-20, 50),
     oneway: () => travelMinutes(booking.ref.km) + int(0, 25),
+    roundtrip: () => Math.max(booking.ref.plan.includedHours * 60, travelMinutes(booking.ref.km, AVG_HIGHWAY_KMPH)) + int(-90, 120),
     outstation: () => booking.days * 1440 - int(60, 300),
   }[type]();
   const endedAt = startedAt + minutes * MIN;
@@ -903,7 +944,8 @@ const audits = out.audits
 const writers = [
   await prepare(Customer, out.customers), await prepare(Car, out.cars), await prepare(Address, out.addresses),
   await prepare(Driver, out.drivers), await prepare(Booking, out.bookings), await prepare(Transaction, out.transactions),
-  await prepare(PaymentOrder, out.orders), await prepare(Payout, out.payouts), await prepare(Review, out.reviews),
+  await prepare(PaymentOrder, out.orders), await prepare(Payout, out.payouts), await prepare(CashCollection, out.collections),
+  await prepare(Review, out.reviews),
   await prepare(Ticket, out.tickets), await prepare(SosAlert, out.sos), await prepare(Notification, out.notifications),
   await prepare(Broadcast, out.broadcasts), await prepare(Banner, out.banners), await prepare(AuditLog, audits),
 ];
@@ -911,6 +953,8 @@ const writers = [
 for (const { fileName, color } of files) fs.writeFileSync(privatePathFor(fileName), placeholderPng(color));
 for (const write of writers) await write();
 for (const coupon of coupons) await Coupon.updateOne({ _id: coupon._id }, { $inc: { usedCount: couponUse.get(String(coupon._id)) || 0 } });
+// Receipt numbers continue after the demo receipts.
+await Counter.updateOne({ _id: 'receipt' }, { $max: { seq: receiptSeq } }, { upsert: true });
 if (!settings.supportPhone) settings.supportPhone = '07314001234';
 if (!settings.supportEmail) settings.supportEmail = 'support@driverin.example';
 await settings.save();
@@ -920,6 +964,7 @@ console.log('Demo data added:');
 console.table({
   customers: out.customers.length, cars: out.cars.length, addresses: out.addresses.length, drivers: out.drivers.length,
   bookings: out.bookings.length, transactions: out.transactions.length, paymentOrders: out.orders.length, payouts: out.payouts.length,
+  cashCollections: out.collections.length,
   reviews: out.reviews.length, tickets: out.tickets.length, sosAlerts: out.sos.length, notifications: out.notifications.length,
   broadcasts: out.broadcasts.length, banners: out.banners.length, auditLogs: audits.length, kycFiles: files.length,
 });

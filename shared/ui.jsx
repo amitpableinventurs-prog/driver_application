@@ -11,6 +11,10 @@ export const words = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+export const TRIP_TYPES = { hourly: 'Hourly', oneway: 'One way', roundtrip: 'Round trip', outstation: 'Outstation', monthly: 'Monthly' };
+export const tripType = (value) => TRIP_TYPES[value] || words(value);
+export const percent = (value) => `${Number(value || 0).toLocaleString('en-IN', { maximumFractionDigits: 1 })}%`;
+
 const TONES = {
   good: ['active', 'approved', 'completed', 'paid', 'resolved', 'online'],
   warn: ['pending', 'submitted', 'searching', 'requested', 'open', 'in_progress', 'accepted', 'arrived', 'unpaid'],

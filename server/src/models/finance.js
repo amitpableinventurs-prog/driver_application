@@ -60,7 +60,25 @@ const couponSchema = new Schema({
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 
+export const COLLECTION_METHODS = ['cash', 'upi', 'bank_transfer'];
+
+/** Dues a driver hands over at the office (cash, UPI or bank transfer), with a receipt number. */
+const cashCollectionSchema = new Schema({
+  receiptNo: { type: String, required: true, unique: true },
+  driver: { ...ref('Driver'), required: true, index: true },
+  amount: { type: Number, required: true, min: 1 },
+  method: { type: String, enum: COLLECTION_METHODS, required: true },
+  reference: String,
+  note: String,
+  balanceBefore: Number,
+  balanceAfter: Number,
+  collectedBy: ref('Admin'),
+  collectedByName: String,
+}, { timestamps: true });
+cashCollectionSchema.index({ createdAt: -1 });
+
 export const Transaction = model('Transaction', transactionSchema);
 export const PaymentOrder = model('PaymentOrder', paymentOrderSchema);
 export const Payout = model('Payout', payoutSchema);
 export const Coupon = model('Coupon', couponSchema);
+export const CashCollection = model('CashCollection', cashCollectionSchema);

@@ -3,7 +3,9 @@ import { badRequest, conflict, forbidden, notFound } from '../core/errors.js';
 import {
   ACTIVE_STATUSES, Booking, Car, City, Coupon, Customer, Driver, Pricing, Review, nextSequence,
 } from '../models/index.js';
-import { calculateFare, roadKm, splitEarnings, travelMinutes } from './fare.js';
+import {
+  AVG_HIGHWAY_KMPH, calculateFare, commissionPercentFor, roadKm, splitEarnings, travelMinutes,
+} from './fare.js';
 import { getSettings } from './settings.js';
 import { credit, debit } from './wallet.js';
 import { notify, sendPush } from './notify.js';
@@ -15,6 +17,7 @@ const NEAR_TERM_MS = HOUR;
 const EARLIEST_ARRIVAL_MS = 2 * HOUR;
 const MONTH_DAYS = 30;
 const DRIVER_STALE_MS = 15 * MINUTE;
+const ROUND_TRIP_MAX_DRIVE_MINUTES = 16 * 60; // longer than this is not a same-day trip
 
 const toPoint = ({ address, lat, lng }) => ({ address, location: { type: 'Point', coordinates: [lng, lat] } });
 const toLatLng = (place) => ({ lng: place.location.coordinates[0], lat: place.location.coordinates[1] });
@@ -27,6 +30,7 @@ export function customerView(booking) {
   const view = booking.toObject();
   INTERNAL_FIELDS.forEach((field) => delete view[field]);
   delete view.commission;
+  delete view.commissionPercent;
   delete view.driverEarning;
   // The customer reads this code out to the driver; it has no use once the trip has started.
   if (!['pending', 'searching', 'accepted', 'arrived'].includes(view.status)) delete view.startOtp;
@@ -98,7 +102,9 @@ const releaseCoupon = (booking) => (booking.coupon
 
 /* ------------------------------ quote & create ------------------------------ */
 
-function planTrip(input, settings) {
+const roundTripKm = (pickup, destination, end = pickup) => Math.round((roadKm(pickup, destination) + roadKm(destination, end)) * 10) / 10;
+
+function planTrip(input, settings, plan) {
   const { type } = input;
   const scheduledAt = input.scheduledAt ? new Date(input.scheduledAt) : new Date();
   const trip = { scheduledAt, km: 0, minutes: 0, days: 1, hoursPerDay: 0 };
@@ -110,6 +116,16 @@ function planTrip(input, settings) {
     if (!input.drop) throw badRequest('drop location is required for a one way booking');
     trip.km = roadKm(input.pickup, input.drop);
     trip.minutes = travelMinutes(trip.km);
+  } else if (type === 'roundtrip') {
+    if (!input.drop) throw badRequest('destination is required for a round trip');
+    trip.km = roundTripKm(input.pickup, input.drop);
+    const driveMinutes = travelMinutes(trip.km, AVG_HIGHWAY_KMPH);
+    if (driveMinutes > ROUND_TRIP_MAX_DRIVE_MINUTES) {
+      throw badRequest('This is too far to go and return the same day. Book an outstation trip instead.', 'ROUND_TRIP_TOO_LONG');
+    }
+    // The fare is estimated on the drive alone; the driver's whole day stays blocked in the schedule.
+    trip.minutes = driveMinutes;
+    trip.blockMinutes = Math.max(plan.includedHours * 60, driveMinutes);
   } else if (type === 'outstation') {
     if (!input.drop) throw badRequest('drop location is required for an outstation booking');
     if (!input.days) throw badRequest('days is required for an outstation booking');
@@ -124,6 +140,7 @@ function planTrip(input, settings) {
   }
 
   trip.endAt = new Date(scheduledAt.getTime() + trip.minutes * MINUTE);
+  trip.plannedEndAt = new Date(scheduledAt.getTime() + (trip.blockMinutes ?? trip.minutes) * MINUTE);
   trip.settings = settings;
   return trip;
 }
@@ -139,7 +156,7 @@ async function loadPlan(cityId, type) {
 export async function quote(customerId, input) {
   const settings = await getSettings();
   const plan = await loadPlan(input.cityId, input.type);
-  const trip = planTrip(input, settings);
+  const trip = planTrip(input, settings, plan);
   const fareArgs = { type: input.type, plan, settings, ...trip, startAt: trip.scheduledAt };
   let coupon = null;
   if (input.couponCode) {
@@ -153,7 +170,7 @@ export async function createBooking(customer, input) {
   const instant = !input.scheduledAt;
   if (instant && input.type === 'monthly') throw badRequest('Monthly bookings need a start date', 'SCHEDULE_REQUIRED');
 
-  const { fare, km, trip, coupon, settings } = await quote(customer._id, input);
+  const { fare, km, trip, coupon, settings, plan } = await quote(customer._id, input);
   const now = Date.now();
   if (!instant && trip.scheduledAt.getTime() < now + settings.minScheduleLeadMinutes * MINUTE) {
     throw badRequest(`Scheduled bookings must be at least ${settings.minScheduleLeadMinutes} minutes ahead`, 'SCHEDULE_TOO_SOON');
@@ -174,7 +191,8 @@ export async function createBooking(customer, input) {
 
   const dispatchAt = instant ? new Date(now) : new Date(trip.scheduledAt.getTime() - settings.dispatchLeadMinutes * MINUTE);
   const dispatchNow = dispatchAt.getTime() <= now;
-  const { commission, driverEarning } = splitEarnings(fare, settings);
+  // An estimate at the plan's rate; the accepting driver's own rate replaces it on accept.
+  const { commission, driverEarning } = splitEarnings(fare, { commissionPercent: commissionPercentFor({ settings, plan }) });
 
   const booking = await Booking.create({
     bookingNo: `DG${await nextSequence('booking')}`,
@@ -187,7 +205,7 @@ export async function createBooking(customer, input) {
     drop: input.drop ? toPoint(input.drop) : undefined,
     isInstant: instant,
     scheduledAt: trip.scheduledAt,
-    plannedEndAt: trip.endAt,
+    plannedEndAt: trip.plannedEndAt,
     hours: input.hours,
     days: input.type === 'outstation' ? input.days : undefined,
     hoursPerDay: input.hoursPerDay,
@@ -235,15 +253,27 @@ export function eligibleDrivers(booking, settings, { exclude = [], limit = setti
   }).limit(limit);
 }
 
+const planOf = (booking) => Pricing.findOne({ city: booking.city, bookingType: booking.type });
+
+/** The offer one driver sees, with the earning worked out at the rate that driver would actually pay. */
+function offerFor(booking, driver, settings, plan) {
+  const offer = driverView(booking, { offer: true });
+  if (booking.fareEstimate) {
+    const commissionPercent = commissionPercentFor({ settings, plan, driver });
+    offer.driverEarning = splitEarnings(booking.fareEstimate, { commissionPercent }).driverEarning;
+  }
+  return offer;
+}
+
 /** Offers the booking to every eligible driver not yet offered it. The first to accept wins. */
 export async function dispatch(booking, settings) {
   const exclude = [...booking.notifiedDrivers, ...booking.rejectedBy];
   const drivers = await eligibleDrivers(booking, settings, { exclude });
   if (!drivers.length) return 0;
   await Booking.updateOne({ _id: booking._id }, { $addToSet: { notifiedDrivers: { $each: drivers.map((d) => d._id) } } });
-  const offer = driverView(booking, { offer: true });
+  const plan = await planOf(booking);
   for (const driver of drivers) {
-    emitTo(rooms.driver(driver._id), 'booking:offer', offer);
+    emitTo(rooms.driver(driver._id), 'booking:offer', offerFor(booking, driver, settings, plan));
     await sendPush('driver', driver._id, { title: 'New booking request', body: booking.pickup.address, data: { bookingId: String(booking._id) } });
   }
   return drivers.length;
@@ -259,7 +289,9 @@ export async function availableForDriver(driver) {
     'carSnapshot.category': { $in: driver.carCategories },
     'pickup.location': { $near: { $geometry: driver.location, $maxDistance: settings.searchRadiusKm * 1000 } },
   }).limit(20).populate('customer', 'name rating');
-  return bookings.map((booking) => driverView(booking, { offer: true }));
+  const plans = await Pricing.find({ city: { $in: [...new Set(bookings.map((booking) => String(booking.city)))] } });
+  const planFor = (booking) => plans.find((plan) => plan.city.equals(booking.city) && plan.bookingType === booking.type);
+  return bookings.map((booking) => offerFor(booking, driver, settings, planFor(booking)));
 }
 
 /* ------------------------------ driver actions ------------------------------ */
@@ -302,7 +334,14 @@ export async function acceptBooking(driverId, bookingId, { adminId } = {}) {
     const settings = await getSettings();
     const nearTerm = await ensureCanTake(driver, booking, settings, adminId);
 
-    const set = { driver: driver._id, acceptedAt: new Date() };
+    // The rate is fixed here, so the earning the driver accepted is the one they are paid on.
+    const commissionPercent = commissionPercentFor({ settings, plan: await planOf(booking), driver });
+    const set = {
+      driver: driver._id,
+      acceptedAt: new Date(),
+      commissionPercent,
+      ...splitEarnings(booking.fareEstimate, { commissionPercent }),
+    };
     if (adminId) set.assignedByAdmin = adminId;
     const updated = await transition({ _id: bookingId, driver: null }, ['pending', 'searching'], 'accepted', set, adminId ? 'admin' : 'driver');
     if (!updated) throw conflict('Another driver accepted this booking first', 'BOOKING_TAKEN');
@@ -364,6 +403,7 @@ function finalFare(booking, plan, settings, { extraCharges, end, coupon }) {
   const minutes = Math.floor((endAt - booking.startedAt) / MINUTE); // a part minute is never billed
   let km = booking.estimatedKm || 0;
   if (booking.type === 'oneway' && end) km = roadKm(toLatLng(booking.pickup), end);
+  if (booking.type === 'roundtrip' && end && booking.drop) km = roundTripKm(toLatLng(booking.pickup), toLatLng(booking.drop), end);
   const days = booking.type === 'outstation' ? Math.max(booking.days, Math.ceil(minutes / 1440)) : 1;
   const fare = calculateFare({
     type: booking.type, plan, settings, minutes, km, days,
@@ -380,13 +420,14 @@ export async function endTrip(driver, bookingId, { extraCharges = 0, lat, lng })
   const coupon = booking.coupon ? await Coupon.findById(booking.coupon) : null;
   const end = Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
   const { fare, endAt, km } = finalFare(booking, plan, settings, { extraCharges, end, coupon });
-  const { commission, driverEarning } = splitEarnings(fare, settings);
+  const commissionPercent = booking.commissionPercent ?? commissionPercentFor({ settings, plan, driver });
+  const { commission, driverEarning } = splitEarnings(fare, { commissionPercent });
 
   const updated = await transition(
     { _id: bookingId, driver: driver._id },
     ['in_progress'],
     'completed',
-    { endedAt: endAt, fareFinal: fare, commission, driverEarning, estimatedKm: km, paymentStatus: 'pending' },
+    { endedAt: endAt, fareFinal: fare, commissionPercent, commission, driverEarning, estimatedKm: km, paymentStatus: 'pending' },
     'driver',
   );
   if (!updated) throw conflict('This trip is not in progress', 'INVALID_STATE');
@@ -511,11 +552,15 @@ export async function cancelByDriver(driver, bookingId, reason) {
   const current = await Booking.findOne({ _id: bookingId, driver: driver._id });
   if (!current) throw notFound('Booking not found');
   const now = new Date();
+  // The next driver's rate is set when they accept; until then the estimate is back at the plan's rate.
+  const estimate = splitEarnings(current.fareEstimate, { commissionPercent: commissionPercentFor({ settings, plan: await planOf(current) }) });
   const booking = await Booking.findOneAndUpdate(
     { _id: bookingId, driver: driver._id, status: { $in: ['accepted', 'arrived'] } },
     {
-      $set: { status: 'searching', searchExpiresAt: searchDeadline(current.scheduledAt, current.isInstant, settings), notifiedDrivers: [] },
-      $unset: { driver: 1, acceptedAt: 1, arrivedAt: 1 },
+      $set: {
+        status: 'searching', searchExpiresAt: searchDeadline(current.scheduledAt, current.isInstant, settings), notifiedDrivers: [], ...estimate,
+      },
+      $unset: { driver: 1, acceptedAt: 1, arrivedAt: 1, commissionPercent: 1 },
       $addToSet: { rejectedBy: driver._id },
       $push: { statusHistory: { status: 'searching', at: now, by: `driver_cancelled: ${reason}` } },
     },

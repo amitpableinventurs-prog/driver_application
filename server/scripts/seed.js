@@ -17,6 +17,7 @@ const CITIES = [
 const PLANS = [
   { bookingType: 'hourly', baseFare: 299, includedHours: 2, extraHourRate: 99, nightCharge: 100 },
   { bookingType: 'oneway', baseFare: 249, includedHours: 1, includedKm: 10, perKmRate: 12, extraHourRate: 99, returnAllowance: 100, nightCharge: 100 },
+  { bookingType: 'roundtrip', perDayRate: 1100, includedHours: 12, includedKm: 250, perKmRate: 6, extraHourRate: 100, foodAllowancePerDay: 200, nightCharge: 150 },
   { bookingType: 'outstation', baseFare: 200, perDayRate: 1200, foodAllowancePerDay: 300, stayAllowancePerNight: 400 },
   { bookingType: 'monthly', includedHours: 8, extraHourRate: 60, monthlyRate: 22000 },
 ];

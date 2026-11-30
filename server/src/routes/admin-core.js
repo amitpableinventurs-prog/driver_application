@@ -75,12 +75,15 @@ api.get('/dashboard', { summary: 'Live KPIs, 14 day trend and status mix', tag: 
   const now = new Date();
   const trendFrom = new Date(now.getTime() - 13 * 86400000);
 
-  const [customers, drivers, onlineDrivers, busyDrivers, pendingKyc, activeBookings, openTickets, openSos, pendingPayouts, statusRows, trend] = await Promise.all([
+  const [
+    customers, drivers, onlineDrivers, busyDrivers, pendingKyc, pendingBank, activeBookings, openTickets, openSos, pendingPayouts, statusRows, trend,
+  ] = await Promise.all([
     Customer.countDocuments({ status: { $ne: 'deleted' } }),
     Driver.countDocuments({ status: { $ne: 'deleted' } }),
     Driver.countDocuments({ isOnline: true }),
     Driver.countDocuments({ activeBooking: { $ne: null } }),
     Driver.countDocuments({ kycStatus: 'submitted' }),
+    Driver.countDocuments({ bankStatus: 'pending', status: { $ne: 'deleted' } }),
     Booking.countDocuments({ status: { $in: ACTIVE_STATUSES } }),
     Ticket.countDocuments({ status: { $in: ['open', 'in_progress'] } }),
     SosAlert.countDocuments({ status: 'open' }),
@@ -91,7 +94,7 @@ api.get('/dashboard', { summary: 'Live KPIs, 14 day trend and status mix', tag: 
   const today = trend.find((day) => day.date === dayKey(now, timezone)) || trend.at(-1);
 
   ok(res, {
-    counts: { customers, drivers, onlineDrivers, busyDrivers, pendingKyc, activeBookings, openTickets, openSos, pendingPayouts },
+    counts: { customers, drivers, onlineDrivers, busyDrivers, pendingKyc, pendingBank, activeBookings, openTickets, openSos, pendingPayouts },
     today,
     trend,
     statusMix: statusRows.map((row) => ({ status: row._id, count: row.count })),

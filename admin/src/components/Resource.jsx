@@ -20,6 +20,7 @@ function cleanValues(fields, values) {
     const value = values[field.name];
     if (field.type === 'number') {
       if (value !== '') output[field.name] = Number(value);
+      else if (field.nullable) output[field.name] = null; // blank clears an optional override
     } else if (field.type === 'date') {
       if (value) output[field.name] = new Date(field.endOfDay ? `${value}T23:59:59+05:30` : `${value}T00:00:00+05:30`).toISOString();
     } else if (field.type === 'checkbox' || value !== '') {
@@ -50,9 +51,10 @@ function ResourceForm({ title, fields, row, onSubmit, onClose }) {
                 </label>
               );
             }
+            const resolve = (text) => (typeof text === 'function' ? text(values) : text);
             return (
               <div key={field.name} className={field.type === 'textarea' ? 'span-2' : undefined}>
-                <Field label={field.label} hint={field.hint}>
+                <Field label={resolve(field.label)} hint={resolve(field.hint)}>
                   {field.type === 'select' ? (
                     <select {...common}>
                       {!field.required && <option value="">None</option>}
@@ -60,7 +62,7 @@ function ResourceForm({ title, fields, row, onSubmit, onClose }) {
                       {field.options.map((option) => <option key={option.value ?? option} value={option.value ?? option}>{option.label ?? words(option)}</option>)}
                     </select>
                   ) : field.type === 'textarea' ? <textarea rows={field.rows || 6} {...common} />
-                    : <input type={field.type || 'text'} step={field.step} min={field.min} {...common} />}
+                    : <input type={field.type || 'text'} step={field.step} min={field.min} max={field.max} {...common} />}
                 </Field>
               </div>
             );

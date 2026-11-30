@@ -5,7 +5,7 @@ Generated from the route code by `npm run docs`. Do not edit by hand.
 - Base URL (local): `http://localhost:5100/api/v1`
 - Interactive docs: `http://localhost:5100/api/docs`
 - Postman: import `docs/postman_collection.json`
-- Total endpoints: **145**
+- Total endpoints: **154**
 
 ## Conventions
 
@@ -126,9 +126,9 @@ Connect to the server root with `auth: { token: accessToken }`.
 
 | Method | Path | Access | What it does | Input (* required) |
 |---|---|---|---|---|
-| POST | `/customer/estimate` | customer | Fare estimate before booking | `type`*: hourly \| oneway \| outstation \| monthly<br>`cityId`*: string<br>`pickup`*: object<br>`drop`: object<br>`scheduledAt`: any<br>`hours`: integer<br>`days`: integer<br>`hoursPerDay`: integer<br>`couponCode`: string |
+| POST | `/customer/estimate` | customer | Fare estimate before booking | `type`*: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`cityId`*: string<br>`pickup`*: object<br>`drop`: object<br>`scheduledAt`: any<br>`hours`: integer<br>`days`: integer<br>`hoursPerDay`: integer<br>`couponCode`: string |
 | GET | `/customer/coupons` | customer | Coupons available right now |  |
-| POST | `/customer/bookings` | customer | Create a booking (instant when scheduledAt is omitted) | `type`*: hourly \| oneway \| outstation \| monthly<br>`cityId`*: string<br>`pickup`*: object<br>`drop`: object<br>`scheduledAt`: any<br>`hours`: integer<br>`days`: integer<br>`hoursPerDay`: integer<br>`couponCode`: string<br>`carId`*: string<br>`paymentMethod`: cash \| wallet \| online<br>`notes`: string |
+| POST | `/customer/bookings` | customer | Create a booking (instant when scheduledAt is omitted) | `type`*: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`cityId`*: string<br>`pickup`*: object<br>`drop`: object<br>`scheduledAt`: any<br>`hours`: integer<br>`days`: integer<br>`hoursPerDay`: integer<br>`couponCode`: string<br>`carId`*: string<br>`paymentMethod`: cash \| wallet \| online<br>`notes`: string |
 | GET | `/customer/bookings` | customer | My bookings | `?page` `?limit` `?scope` |
 | GET | `/customer/bookings/{id}` | customer | Booking detail |  |
 | POST | `/customer/bookings/{id}/cancel` | customer | Cancel a booking (a fee may apply after a driver is assigned) | `reason`*: string |
@@ -232,6 +232,7 @@ Connect to the server root with `auth: { token: accessToken }`.
 | POST | `/driver/payments/verify` | driver | Confirm a dues payment after gateway checkout | `orderId`*: string<br>`gatewayPaymentId`*: string<br>`signature`: string |
 | GET | `/driver/payouts` | driver | My payout requests | `?page` `?limit` |
 | POST | `/driver/payouts` | driver | Request a payout; the amount is held from the wallet immediately | `amount`*: integer |
+| GET | `/driver/collections` | driver | Receipts for dues I paid at the office | `?page` `?limit` |
 
 ### Admin: Account
 
@@ -278,12 +279,14 @@ Connect to the server root with `auth: { token: accessToken }`.
 | Method | Path | Access | What it does | Input (* required) |
 |---|---|---|---|---|
 | GET | `/admin/drivers/live` | admin (`drivers`) | Online drivers with location for the live map |  |
-| GET | `/admin/drivers` | admin (`drivers`) | List drivers | `?page` `?limit` `?search` `?status` `?kycStatus` `?online` |
+| GET | `/admin/drivers` | admin (`drivers`) | List drivers | `?page` `?limit` `?search` `?status` `?kycStatus` `?bankStatus` `?online` |
 | GET | `/admin/drivers/{id}` | admin (`drivers`) | Driver detail with documents and recent trips |  |
 | PATCH | `/admin/drivers/{id}/status` | admin (`drivers`) | Suspend or reactivate a driver | `status`*: active \| suspended<br>`reason`: string |
 | GET | `/admin/drivers/{id}/documents/{documentId}/file` | admin (`drivers`) | Download a KYC document |  |
 | PATCH | `/admin/drivers/{id}/documents/{documentId}` | admin (`drivers`) | Approve or reject one KYC document | `status`*: approved \| rejected<br>`rejectionReason`: string |
 | POST | `/admin/drivers/{id}/kyc` | admin (`drivers`) | Final KYC decision | `decision`*: approved \| rejected<br>`reason`: string |
+| POST | `/admin/drivers/{id}/bank` | admin (`drivers`) | Approve or reject the payout bank details | `decision`*: approved \| rejected<br>`reason`: string |
+| PATCH | `/admin/drivers/{id}/commission` | admin (`finance`) | Set or clear a custom commission rate for one driver | `commissionPercent`*: any |
 | POST | `/admin/drivers/{id}/wallet` | admin (`finance`) | Credit or debit a driver wallet | `direction`*: credit \| debit<br>`amount`*: integer<br>`note`*: string |
 
 ### Admin: Bookings
@@ -328,8 +331,8 @@ Connect to the server root with `auth: { token: accessToken }`.
 | POST | `/admin/cities` | admin (`pricing`) | Create city | `name`*: string<br>`state`*: string<br>`lat`: number<br>`lng`: number<br>`isActive`: boolean |
 | PATCH | `/admin/cities/{id}` | admin (`pricing`) | Update city | `name`*: string<br>`state`*: string<br>`lat`: number<br>`lng`: number<br>`isActive`: boolean |
 | GET | `/admin/pricing` | admin (`pricing`) | List pricing plans | `?page` `?limit` |
-| POST | `/admin/pricing` | admin (`pricing`) | Create pricing plan | `city`*: string<br>`bookingType`*: hourly \| oneway \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`isActive`: boolean |
-| PATCH | `/admin/pricing/{id}` | admin (`pricing`) | Update pricing plan | `city`: string<br>`bookingType`: hourly \| oneway \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`isActive`: boolean |
+| POST | `/admin/pricing` | admin (`pricing`) | Create pricing plan | `city`*: string<br>`bookingType`*: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionPercent`: any<br>`isActive`: boolean |
+| PATCH | `/admin/pricing/{id}` | admin (`pricing`) | Update pricing plan | `city`: string<br>`bookingType`: hourly \| oneway \| roundtrip \| outstation \| monthly<br>`baseFare`: integer<br>`includedHours`: number<br>`extraHourRate`: integer<br>`includedKm`: number<br>`perKmRate`: integer<br>`returnAllowance`: integer<br>`perDayRate`: integer<br>`foodAllowancePerDay`: integer<br>`stayAllowancePerNight`: integer<br>`monthlyRate`: integer<br>`nightCharge`: integer<br>`commissionPercent`: any<br>`isActive`: boolean |
 | DELETE | `/admin/pricing/{id}` | admin (`pricing`) | Delete pricing plan |  |
 | GET | `/admin/coupons` | admin (`coupons`) | List coupons | `?page` `?limit` |
 | POST | `/admin/coupons` | admin (`coupons`) | Create coupon | `code`*: string<br>`description`: string<br>`discountType`*: flat \| percent<br>`value`*: integer<br>`maxDiscount`: integer<br>`minFare`: integer<br>`validFrom`*: any<br>`validTo`*: any<br>`usageLimit`: integer<br>`perUserLimit`: integer<br>`isActive`: boolean |
@@ -351,3 +354,19 @@ Connect to the server root with `auth: { token: accessToken }`.
 | DELETE | `/admin/pages/{id}` | admin (`content`) | Delete page |  |
 | GET | `/admin/broadcasts` | admin (`content`) | Sent broadcasts | `?page` `?limit` |
 | POST | `/admin/broadcasts` | admin (`content`) | Send a notification to all customers, drivers or everyone | `audience`*: customers \| drivers \| all<br>`title`*: string<br>`body`*: string |
+
+### Admin: Cash collection
+
+| Method | Path | Access | What it does | Input (* required) |
+|---|---|---|---|---|
+| GET | `/admin/cash/summary` | admin (`finance`) | Outstanding driver dues, cash taken on trips and dues received | `?from` `?to` |
+| GET | `/admin/cash/drivers` | admin (`finance`) | Drivers who owe the platform, most owed first | `?page` `?limit` `?search` `?scope` |
+| GET | `/admin/cash/collections` | admin (`finance`) | Dues collected at the office, with receipts | `?page` `?limit` `?search` `?driverId` `?method` `?from` `?to` |
+| POST | `/admin/cash/collections` | admin (`finance`) | Record dues a driver paid at the office; credits the wallet and issues a receipt | `driverId`*: string<br>`amount`*: integer<br>`method`*: cash \| upi \| bank_transfer<br>`reference`: string<br>`note`: string |
+
+### Admin: Commission
+
+| Method | Path | Access | What it does | Input (* required) |
+|---|---|---|---|---|
+| GET | `/admin/commission` | admin (`finance`) | Commission rates: the platform default and every plan and driver override |  |
+| GET | `/admin/reports/commission` | admin (`finance`) | Commission earned on completed trips, by booking type, city, driver and rate | `?from` `?to` |

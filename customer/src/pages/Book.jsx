@@ -10,6 +10,7 @@ import { CarForm } from './Garage.jsx';
 const TYPES = [
   { key: 'hourly', title: 'Hourly', hint: 'Errands, meetings, a night out' },
   { key: 'oneway', title: 'One way', hint: 'Drive my car to a place' },
+  { key: 'roundtrip', title: 'Round trip', hint: 'Out of town and back the same day' },
   { key: 'outstation', title: 'Outstation', hint: 'Trips out of the city' },
   { key: 'monthly', title: 'Monthly', hint: 'A regular driver for a month' },
 ];
@@ -91,7 +92,8 @@ export default function Book() {
   }, [data.data]);
 
   const city = data.data?.cities.find((item) => item._id === form.cityId);
-  const needsDrop = form.type === 'oneway' || form.type === 'outstation';
+  const needsDrop = ['oneway', 'roundtrip', 'outstation'].includes(form.type);
+  const dropLabel = form.type === 'roundtrip' ? 'Destination' : 'Drop';
   const scheduled = form.when === 'later' || form.type === 'monthly';
 
   const payload = useMemo(() => {
@@ -195,11 +197,12 @@ export default function Book() {
           <section className="card stack">
             <h2>Where?</h2>
             <PlacePicker label="Pickup" value={pickup} onChange={setPickup} saved={addresses} city={city} active={pinning === 'pickup'} onActivate={() => setPinning('pickup')} />
-            {needsDrop && <PlacePicker label="Drop" value={drop} onChange={setDrop} saved={addresses} city={city} active={pinning === 'drop'} onActivate={() => setPinning('drop')} />}
+            {needsDrop && <PlacePicker label={dropLabel} value={drop} onChange={setDrop} saved={addresses} city={city} active={pinning === 'drop'} onActivate={() => setPinning('drop')} />}
+            {form.type === 'roundtrip' && <p className="small muted">The driver takes you there, waits, and drives you back to the pickup.</p>}
             {needsDrop && (
               <div className="seg" role="group" aria-label="Which point the map sets">
                 <button type="button" aria-pressed={pinning === 'pickup'} onClick={() => setPinning('pickup')}>Pin pickup</button>
-                <button type="button" aria-pressed={pinning === 'drop'} onClick={() => setPinning('drop')}>Pin drop</button>
+                <button type="button" aria-pressed={pinning === 'drop'} onClick={() => setPinning('drop')}>Pin {dropLabel.toLowerCase()}</button>
               </div>
             )}
             <MapView center={center} zoom={12} markers={markers} onPick={onPick} height={280} />
@@ -232,13 +235,17 @@ export default function Book() {
         <aside className="book-side stack">
           <section className="card stack">
             <h2>Fare estimate</h2>
-            {estimate.state === 'idle' && <p className="muted">Add your {needsDrop ? 'pickup and drop' : 'pickup'} to see the fare.</p>}
+            {estimate.state === 'idle' && <p className="muted">Add your {needsDrop ? `pickup and ${dropLabel.toLowerCase()}` : 'pickup'} to see the fare.</p>}
             {estimate.state === 'loading' && !estimate.fare && <Spinner label="Calculating" />}
             {estimate.state === 'error' && <p role="alert" style={{ color: 'var(--bad)' }}>{estimate.error.message}</p>}
             {estimate.fare && estimate.state !== 'error' && (
               <>
                 <FareLines fare={estimate.fare} />
-                {estimate.estimatedKm > 0 && <p className="small muted">About {estimate.estimatedKm} km. The final fare depends on actual time and distance.</p>}
+                {estimate.estimatedKm > 0 && (
+                  <p className="small muted">
+                    About {estimate.estimatedKm} km{form.type === 'roundtrip' ? ' there and back' : ''}. The final fare depends on actual time and distance.
+                  </p>
+                )}
               </>
             )}
             <Field label="Coupon">

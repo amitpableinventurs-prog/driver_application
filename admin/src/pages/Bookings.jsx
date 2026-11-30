@@ -2,14 +2,14 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Download } from 'lucide-react';
 import {
-  Badge, DataTable, Empty, ErrorBox, FareLines, Field, Modal, Pager, PromptModal, Spinner, dateTime, rupees, useAction, useFetch, useList, words,
+  Badge, DataTable, Empty, ErrorBox, FareLines, Field, Modal, Pager, PromptModal, Spinner, TRIP_TYPES, dateTime, percent, rupees, tripType, useAction, useFetch, useList, words,
 } from '@shared/ui.jsx';
 import { MapView, toLatLng } from '@shared/map.jsx';
 import { useRealtime } from '@shared/realtime.js';
 import { api, openBlob } from '../client.js';
 
 const STATUSES = ['pending', 'searching', 'accepted', 'arrived', 'in_progress', 'completed', 'cancelled', 'no_driver'];
-const TYPES = ['hourly', 'oneway', 'outstation', 'monthly'];
+const TYPES = Object.keys(TRIP_TYPES);
 const ACTIVE = ['pending', 'searching', 'accepted', 'arrived', 'in_progress'];
 
 export function Bookings() {
@@ -25,7 +25,7 @@ export function Bookings() {
 
   const columns = [
     { label: 'Booking', render: (b) => <strong>{b.bookingNo}</strong> },
-    { label: 'Type', render: (b) => words(b.type) },
+    { label: 'Type', render: (b) => tripType(b.type) },
     { label: 'Customer', render: (b) => <>{b.customer?.name || 'Customer'}<div className="muted small">{b.customer?.phone}</div></> },
     { label: 'Driver', render: (b) => (b.driver ? <>{b.driver.name}<div className="muted small">{b.driver.phone}</div></> : <span className="muted">Unassigned</span>) },
     { label: 'City', render: (b) => b.city?.name },
@@ -49,7 +49,7 @@ export function Bookings() {
           </select>
           <select aria-label="Type" value={list.filters.type} onChange={(e) => list.setFilter('type', e.target.value)}>
             <option value="">All types</option>
-            {TYPES.map((type) => <option key={type} value={type}>{words(type)}</option>)}
+            {TYPES.map((type) => <option key={type} value={type}>{tripType(type)}</option>)}
           </select>
         </div>
         {list.error ? <ErrorBox error={list.error} onRetry={list.reload} />
@@ -155,14 +155,15 @@ export function BookingDetail({ me }) {
         <div className="stack">
           <section className="card">
             <dl className="facts">
-              <div><dt>Type</dt><dd>{words(booking.type)}</dd></div>
+              <div><dt>Type</dt><dd>{tripType(booking.type)}</dd></div>
               <div><dt>City</dt><dd>{booking.city?.name}</dd></div>
               <div><dt>Scheduled</dt><dd>{dateTime(booking.scheduledAt)}</dd></div>
               <div><dt>Car</dt><dd>{booking.carSnapshot?.name} ({booking.carSnapshot?.registrationNumber})</dd></div>
               <div><dt>Transmission</dt><dd>{words(booking.carSnapshot?.transmission)}</dd></div>
               <div><dt>Payment</dt><dd>{words(booking.paymentMethod)}</dd></div>
               <div><dt>Pickup</dt><dd>{booking.pickup?.address}</dd></div>
-              {booking.drop?.address && <div><dt>Drop</dt><dd>{booking.drop.address}</dd></div>}
+              {booking.drop?.address && <div><dt>{booking.type === 'roundtrip' ? 'Destination' : 'Drop'}</dt><dd>{booking.drop.address}</dd></div>}
+              {booking.estimatedKm > 0 && <div><dt>Distance</dt><dd>{booking.estimatedKm} km{booking.type === 'roundtrip' ? ' there and back' : ''}</dd></div>}
               {booking.notes && <div><dt>Customer note</dt><dd>{booking.notes}</dd></div>}
               {booking.cancellation?.by && <div><dt>Cancelled by</dt><dd>{words(booking.cancellation.by)}: {booking.cancellation.reason}</dd></div>}
             </dl>
@@ -196,7 +197,7 @@ export function BookingDetail({ me }) {
             <FareLines fare={booking.fareFinal?.total !== undefined ? booking.fareFinal : booking.fareEstimate} />
             <hr className="divider" />
             <dl className="fare">
-              <div><dt>Commission</dt><dd>{rupees(booking.commission)}</dd></div>
+              <div><dt>Commission{(booking.commissionPercent ?? null) !== null ? ` (${percent(booking.commissionPercent)})` : ''}</dt><dd>{rupees(booking.commission)}</dd></div>
               <div><dt>Driver earning</dt><dd>{rupees(booking.driverEarning)}</dd></div>
             </dl>
             {booking.couponCode && <p className="small muted">Coupon {booking.couponCode}</p>}

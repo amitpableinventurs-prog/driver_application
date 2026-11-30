@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  Badge, DataTable, Empty, ErrorBox, Field, Pager, Spinner, dateOnly, dateTime, rupees, useAction, useFetch, useList, words,
+  Badge, DataTable, Empty, ErrorBox, Field, Pager, Spinner, TRIP_TYPES, dateOnly, dateTime, percent, rupees, tripType, useAction, useFetch, useList, words,
 } from '@shared/ui.jsx';
 import { assetUrl } from '@shared/api.js';
 import { api } from '../client.js';
@@ -38,9 +38,11 @@ export function Pricing() {
   if (cities.error) return <ErrorBox error={cities.error} onRetry={cities.reload} />;
 
   const type = (...names) => (values) => names.includes(values.bookingType);
+  const isRoundTrip = (values) => values.bookingType === 'roundtrip';
   const summary = (plan) => ({
     hourly: `${rupees(plan.baseFare)} for ${plan.includedHours}h, then ${rupees(plan.extraHourRate)}/h`,
     oneway: `${rupees(plan.baseFare)} for ${plan.includedKm} km, then ${rupees(plan.perKmRate)}/km`,
+    roundtrip: `${rupees(plan.perDayRate)}/day for ${plan.includedKm} km and ${plan.includedHours}h, then ${rupees(plan.perKmRate)}/km`,
     outstation: `${rupees(plan.perDayRate)}/day + ${rupees(plan.foodAllowancePerDay)} food`,
     monthly: `${rupees(plan.monthlyRate)}/month for ${plan.includedHours}h a day`,
   }[plan.bookingType]);
@@ -48,30 +50,38 @@ export function Pricing() {
   return (
     <Resource
       title="Pricing"
-      subtitle="One plan per city and booking type. Commission and tax are in Settings."
+      subtitle="One plan per city and booking type. Tax is in Settings. A plan can set its own commission; blank uses the Settings default."
       path="/admin/pricing"
       singular="Plan"
       columns={[
         { label: 'City', render: (p) => <strong>{p.city?.name}</strong> },
-        { label: 'Type', render: (p) => words(p.bookingType) },
+        { label: 'Type', render: (p) => tripType(p.bookingType) },
         { label: 'Rate', render: summary },
         { label: 'Night charge', render: (p) => (p.nightCharge ? rupees(p.nightCharge) : '—') },
+        { label: 'Commission', render: (p) => (p.commissionPercent ?? null) === null ? <span className="muted">Default</span> : percent(p.commissionPercent) },
         { label: 'Status', render: active },
       ]}
       fields={[
         { name: 'city', label: 'City', type: 'select', required: true, read: (p) => p.city?._id, options: cities.data.items.map((c) => ({ value: c._id, label: c.name })) },
-        { name: 'bookingType', label: 'Booking type', type: 'select', required: true, options: ['hourly', 'oneway', 'outstation', 'monthly'] },
+        { name: 'bookingType', label: 'Booking type', type: 'select', required: true, options: Object.entries(TRIP_TYPES).map(([value, label]) => ({ value, label })) },
         { name: 'baseFare', label: 'Base fare (₹)', type: 'number', min: 0, when: type('hourly', 'oneway', 'outstation') },
-        { name: 'includedHours', label: 'Included hours', type: 'number', min: 0, step: 'any', when: type('hourly', 'oneway', 'monthly'), hint: 'Hours per day for monthly plans' },
-        { name: 'extraHourRate', label: 'Extra hour rate (₹)', type: 'number', min: 0, when: type('hourly', 'oneway', 'monthly') },
-        { name: 'includedKm', label: 'Included km', type: 'number', min: 0, step: 'any', when: type('oneway') },
-        { name: 'perKmRate', label: 'Per km rate (₹)', type: 'number', min: 0, when: type('oneway') },
+        { name: 'perDayRate', label: (v) => (isRoundTrip(v) ? 'Day rate (₹)' : 'Per day rate (₹)'), type: 'number', min: 0, when: type('roundtrip', 'outstation') },
+        {
+          name: 'includedHours', label: 'Included hours', type: 'number', min: 0, step: 'any', when: type('hourly', 'oneway', 'roundtrip', 'monthly'),
+          hint: (v) => ({ monthly: 'Hours per day', roundtrip: 'Hours the day rate covers' }[v.bookingType]),
+        },
+        { name: 'extraHourRate', label: 'Extra hour rate (₹)', type: 'number', min: 0, when: type('hourly', 'oneway', 'roundtrip', 'monthly') },
+        { name: 'includedKm', label: 'Included km', type: 'number', min: 0, step: 'any', when: type('oneway', 'roundtrip'), hint: (v) => (isRoundTrip(v) ? 'Counted there and back' : undefined) },
+        { name: 'perKmRate', label: 'Per km rate (₹)', type: 'number', min: 0, when: type('oneway', 'roundtrip'), hint: (v) => (isRoundTrip(v) ? 'For each km over the included km' : undefined) },
         { name: 'returnAllowance', label: 'Driver return allowance (₹)', type: 'number', min: 0, when: type('oneway') },
-        { name: 'perDayRate', label: 'Per day rate (₹)', type: 'number', min: 0, when: type('outstation') },
-        { name: 'foodAllowancePerDay', label: 'Food per day (₹)', type: 'number', min: 0, when: type('outstation') },
+        { name: 'foodAllowancePerDay', label: (v) => (isRoundTrip(v) ? 'Food allowance (₹)' : 'Food per day (₹)'), type: 'number', min: 0, when: type('roundtrip', 'outstation') },
         { name: 'stayAllowancePerNight', label: 'Stay per night (₹)', type: 'number', min: 0, when: type('outstation') },
         { name: 'monthlyRate', label: 'Monthly rate (₹)', type: 'number', min: 0, when: type('monthly') },
-        { name: 'nightCharge', label: 'Night charge (₹)', type: 'number', min: 0, when: type('hourly', 'oneway') },
+        { name: 'nightCharge', label: 'Night charge (₹)', type: 'number', min: 0, when: type('hourly', 'oneway', 'roundtrip') },
+        {
+          name: 'commissionPercent', label: 'Commission (%)', type: 'number', min: 0, max: 100, step: 'any', nullable: true,
+          hint: 'Leave blank to use the default in Settings. A driver with a custom rate pays that instead.',
+        },
         { name: 'isActive', label: 'Active', type: 'checkbox' },
       ]}
     />

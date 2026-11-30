@@ -1,6 +1,6 @@
 # Driver IN
 
-Hire-a-driver platform: a customer books a verified driver to drive the customer's own car, by the hour, one way, outstation or monthly.
+Hire-a-driver platform: a customer books a verified driver to drive the customer's own car, by the hour, one way, round trip, outstation or monthly.
 
 | Part | Folder | Local URL |
 |---|---|---|
@@ -52,10 +52,13 @@ Customer and driver logins use a phone OTP. In development the OTP comes back in
 All amounts are whole rupees.
 
 - **Fare:** `subtotal - discount + tax + tolls/parking`. Tax applies after the discount.
-- **Commission** is a percentage of the subtotal. The driver earns `subtotal - commission + tolls/parking`, so the platform funds coupons.
+- **Round trip** is out of town and back the same day. The day rate covers the plan's included hours and km (there and back); after that the per-km and extra-hour rates apply, plus the food allowance and, at night, the night charge. The estimate covers the drive time; the driver's schedule is blocked for the full included hours. Trips longer than 16 hours of driving must be booked as outstation.
+- **Commission** is a percentage of the subtotal. The driver earns `subtotal - commission + tolls/parking`, so the platform funds coupons. The rate is the driver's own rate if set (Admin > Drivers), otherwise the pricing plan's rate if set (Admin > Pricing), otherwise the default in Settings. It is fixed when the driver accepts, so a later change never alters a trip already taken. Admin > Commission lists every override and reports commission by type, city, driver and rate.
 - **Cash trip:** the driver keeps the cash and the wallet is debited the difference, so a driver wallet can go negative. Below the dues limit in Settings the driver cannot go online.
+- **Cash collection:** a driver clears dues online (`/driver/wallet/pay-dues`) or at the office. Admin > Cash collection lists who owes, and "Record payment" (cash, UPI or bank transfer) credits the wallet once and issues a receipt number (`RC…`). It cannot exceed what the driver owes, and UPI and bank transfers need a reference.
 - **Wallet and online trips:** the driver wallet is credited the earning. A wallet trip the balance cannot cover falls back to cash.
-- **Payouts:** the amount leaves the driver wallet on request and returns if rejected. Bank transfers are done by hand, then recorded with "Mark paid".
+- **Bank details** need an admin's approval (Admin > Drivers, filter "Bank details: Waiting for approval"). Any change sends them back for review; saving the same details again keeps the approval.
+- **Payouts:** only to approved bank details. The amount leaves the driver wallet on request and returns if rejected. Bank transfers are done by hand, then recorded with "Mark paid".
 - Every wallet movement has a unique idempotency key, so retries and webhook repeats cannot double-pay.
 
 ## Before going live

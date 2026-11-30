@@ -2,20 +2,28 @@ import { useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Check, Eye, X } from 'lucide-react';
 import {
-  Badge, DataTable, Empty, ErrorBox, Pager, PromptModal, Spinner, dateOnly, dateTime, rupees, useAction, useFetch, useList, words,
+  Badge, DataTable, Empty, ErrorBox, Pager, PromptModal, Spinner, dateOnly, dateTime, percent, rupees, useAction, useFetch, useList, words,
 } from '@shared/ui.jsx';
 import { api, openBlob } from '../client.js';
 import { WalletModal, TransactionsCard } from '../components/Wallet.jsx';
+import { CollectionModal } from '../components/Collection.jsx';
+import { DriverRateModal } from '../components/DriverRate.jsx';
+
+const BANK_LABELS = { not_added: 'Not added', pending: 'Waiting for approval', approved: 'Approved', rejected: 'Rejected' };
+const BankBadge = ({ status }) => <Badge value={status === 'not_added' ? 'none' : status} label={BANK_LABELS[status] || words(status)} />;
 
 export function Drivers() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
-  const list = useList((query) => api.get('/admin/drivers', query), { search: '', kycStatus: params.get('kyc') || '', status: '', online: '' });
+  const list = useList((query) => api.get('/admin/drivers', query), {
+    search: '', kycStatus: params.get('kyc') || '', bankStatus: params.get('bank') || '', status: '', online: '',
+  });
 
   const columns = [
     { label: 'Driver', render: (d) => <><strong>{d.name || 'Not set'}</strong><div className="muted small">{d.phone}</div></> },
     { label: 'City', render: (d) => d.city?.name },
     { label: 'KYC', render: (d) => <Badge value={d.kycStatus} /> },
+    { label: 'Bank', render: (d) => <BankBadge status={d.bankStatus} /> },
     { label: 'Status', render: (d) => <Badge value={d.status} /> },
     { label: 'Availability', render: (d) => (d.isOnline ? <Badge value="online" label={d.activeBooking ? 'On a booking' : 'Online'} /> : <span className="muted">Offline</span>) },
     { label: 'Rating', align: 'right', render: (d) => (d.ratingCount ? `${d.rating} ★` : '—') },
@@ -25,13 +33,17 @@ export function Drivers() {
 
   return (
     <>
-      <div className="page-head"><div><h1>Drivers</h1><p>Review KYC, manage access and wallets</p></div></div>
+      <div className="page-head"><div><h1>Drivers</h1><p>Review KYC and bank details, manage access and wallets</p></div></div>
       <section className="card card-flush">
         <div className="filters">
           <input type="search" placeholder="Name or phone" aria-label="Search drivers" value={list.filters.search} onChange={(e) => list.setFilter('search', e.target.value)} />
           <select aria-label="KYC" value={list.filters.kycStatus} onChange={(e) => list.setFilter('kycStatus', e.target.value)}>
             <option value="">All KYC</option>
             {['not_submitted', 'submitted', 'approved', 'rejected'].map((value) => <option key={value} value={value}>{words(value)}</option>)}
+          </select>
+          <select aria-label="Bank details" value={list.filters.bankStatus} onChange={(e) => list.setFilter('bankStatus', e.target.value)}>
+            <option value="">All bank details</option>
+            {Object.entries(BANK_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
           <select aria-label="Status" value={list.filters.status} onChange={(e) => list.setFilter('status', e.target.value)}>
             <option value="">All statuses</option>
@@ -96,12 +108,21 @@ export function DriverDetail({ me }) {
   if (loading && !data) return <Spinner />;
   if (error && !data) return <ErrorBox error={error} onRetry={reload} />;
 
-  const { driver, bookings, transactions, requiredDocuments } = data;
+  const { driver, bookings, transactions, requiredDocuments, defaultCommissionPercent, duesLimit } = data;
   const approvedTypes = driver.documents.filter((d) => d.status === 'approved').map((d) => d.type);
   const missing = requiredDocuments.filter((type) => !approvedTypes.includes(type));
+  const canFinance = me.permissions.includes('finance');
+  const hasCustomRate = (driver.commissionPercent ?? null) !== null;
+  const dues = Math.max(0, -driver.walletBalance);
 
   const approveKyc = async () => {
     if (await run(() => api.post(`/admin/drivers/${id}/kyc`, { decision: 'approved' }), 'KYC approved. The driver has been notified.')) reload();
+  };
+  const approveBank = async () => {
+    if (await run(() => api.post(`/admin/drivers/${id}/bank`, { decision: 'approved' }), 'Bank details approved. The driver can request payouts.')) reload();
+  };
+  const resetRate = async () => {
+    if (await run(() => api.patch(`/admin/drivers/${id}/commission`, { commissionPercent: null }), 'Back on the standard rate')) reload();
   };
   const reactivate = async () => {
     if (await run(() => api.patch(`/admin/drivers/${id}/status`, { status: 'active' }), 'Driver reactivated')) reload();
@@ -168,27 +189,78 @@ export function DriverDetail({ me }) {
           </section>
           <section className="card">
             <dl className="facts">
-              <div><dt>Wallet</dt><dd>{rupees(driver.walletBalance)}</dd></div>
+              <div><dt>Wallet</dt><dd style={driver.walletBalance < 0 ? { color: 'var(--bad)' } : undefined}>{rupees(driver.walletBalance)}</dd></div>
               <div><dt>Rating</dt><dd>{driver.ratingCount ? `${driver.rating} ★ (${driver.ratingCount})` : 'No ratings'}</dd></div>
               <div><dt>Trips</dt><dd>{driver.totalTrips}</dd></div>
               <div><dt>Backed out</dt><dd>{driver.cancelledTrips}</dd></div>
             </dl>
+            {dues > 0 && (
+              <div className="row-between" style={{ marginTop: 12 }}>
+                <span className="small">
+                  Owes {rupees(dues)} from cash trips.
+                  {driver.walletBalance < duesLimit && <strong style={{ color: 'var(--bad)' }}> Below the {rupees(-duesLimit)} limit, cannot go online.</strong>}
+                </span>
+                {canFinance && <button className="btn btn-primary" onClick={() => setDialog('collect')}>Record payment</button>}
+              </div>
+            )}
           </section>
           <section className="card">
-            <h2 style={{ marginBottom: 10 }}>Bank details</h2>
+            <div className="card-head">
+              <h2>Bank details</h2>
+              <BankBadge status={driver.bankStatus} />
+            </div>
             {driver.bank?.accountNumber ? (
-              <dl className="facts">
-                <div><dt>Holder</dt><dd>{driver.bank.accountHolder}</dd></div>
-                <div><dt>Account</dt><dd>{driver.bank.accountNumber}</dd></div>
-                <div><dt>IFSC</dt><dd>{driver.bank.ifsc}</dd></div>
-                {driver.bank.upiId && <div><dt>UPI</dt><dd>{driver.bank.upiId}</dd></div>}
-              </dl>
+              <>
+                <dl className="facts">
+                  <div><dt>Holder</dt><dd>{driver.bank.accountHolder}</dd></div>
+                  <div><dt>Account</dt><dd className="mono">{driver.bank.accountNumber}</dd></div>
+                  <div><dt>IFSC</dt><dd className="mono">{driver.bank.ifsc}</dd></div>
+                  {driver.bank.upiId && <div><dt>UPI</dt><dd>{driver.bank.upiId}</dd></div>}
+                  {driver.bankSubmittedAt && <div><dt>Submitted</dt><dd>{dateTime(driver.bankSubmittedAt)}</dd></div>}
+                  {driver.bankReviewedAt && driver.bankStatus !== 'pending' && <div><dt>Reviewed</dt><dd>{dateTime(driver.bankReviewedAt)}</dd></div>}
+                </dl>
+                {driver.bankStatus === 'rejected' && <p className="small" style={{ color: 'var(--bad)', marginTop: 10 }}>Rejected: {driver.bankRejectionReason}</p>}
+                {driver.bankStatus === 'pending' && <p className="muted small" style={{ marginTop: 10 }}>Check the holder name matches the driver before approving. Payouts are blocked until then.</p>}
+                <div className="row-end" style={{ marginTop: 12 }}>
+                  {driver.bankStatus !== 'rejected' && (
+                    <button className="btn" onClick={() => setDialog('rejectBank')}>{driver.bankStatus === 'approved' ? 'Revoke approval' : 'Reject'}</button>
+                  )}
+                  {driver.bankStatus !== 'approved' && <button className="btn btn-primary" disabled={busy} onClick={approveBank}>Approve bank details</button>}
+                </div>
+              </>
             ) : <p className="muted">Not added yet</p>}
+          </section>
+          <section className="card">
+            <div className="card-head">
+              <h2>Commission</h2>
+              {canFinance && (
+                <div className="row">
+                  {hasCustomRate && <button className="btn" disabled={busy} onClick={resetRate}>Use standard</button>}
+                  <button className="btn" onClick={() => setDialog('rate')}>{hasCustomRate ? 'Change' : 'Set own rate'}</button>
+                </div>
+              )}
+            </div>
+            {hasCustomRate
+              ? <p><strong>{percent(driver.commissionPercent)}</strong> <span className="muted small">own rate, on bookings accepted from when it was set</span></p>
+              : <p className="muted small">Standard: the city plan's rate if it has one, otherwise {percent(defaultCommissionPercent)}.</p>}
           </section>
         </div>
       </div>
 
       {dialog === 'wallet' && <WalletModal path={`/admin/drivers/${id}/wallet`} name={driver.name} onClose={() => setDialog(null)} onDone={reload} />}
+      {dialog === 'collect' && <CollectionModal driver={driver} onClose={() => setDialog(null)} onDone={() => reload({ quiet: true })} />}
+      {dialog === 'rate' && <DriverRateModal driver={driver} defaultPercent={defaultCommissionPercent} onClose={() => setDialog(null)} onDone={() => reload({ quiet: true })} />}
+      {dialog === 'rejectBank' && (
+        <PromptModal
+          title={driver.bankStatus === 'approved' ? 'Revoke bank approval' : 'Reject bank details'}
+          label="Reason (shown to the driver)"
+          confirmLabel={driver.bankStatus === 'approved' ? 'Revoke approval' : 'Reject bank details'}
+          placeholder="Account holder name does not match the driver"
+          danger
+          onClose={() => setDialog(null)}
+          onSubmit={async (reason) => { await api.post(`/admin/drivers/${id}/bank`, { decision: 'rejected', reason }); await reload(); return true; }}
+        />
+      )}
       {dialog === 'suspend' && (
         <PromptModal
           title={`Suspend ${driver.name || 'driver'}`}

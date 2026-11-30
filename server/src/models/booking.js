@@ -4,7 +4,7 @@ import { geoPoint } from './people.js';
 const { Schema, model } = mongoose;
 const ref = (name) => ({ type: Schema.Types.ObjectId, ref: name });
 
-export const BOOKING_TYPES = ['hourly', 'oneway', 'outstation', 'monthly'];
+export const BOOKING_TYPES = ['hourly', 'oneway', 'roundtrip', 'outstation', 'monthly'];
 export const PAYMENT_METHODS = ['cash', 'wallet', 'online'];
 export const ACTIVE_STATUSES = ['pending', 'searching', 'accepted', 'arrived', 'in_progress'];
 
@@ -63,6 +63,8 @@ const bookingSchema = new Schema({
   assignedByAdmin: ref('Admin'),
   fareEstimate: fareSchema,
   fareFinal: fareSchema,
+  // Fixed when a driver accepts, so a later rate change never alters a trip already taken.
+  commissionPercent: Number,
   commission: { type: Number, default: 0 },
   driverEarning: { type: Number, default: 0 },
   coupon: ref('Coupon'),

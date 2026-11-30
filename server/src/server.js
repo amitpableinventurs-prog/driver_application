@@ -5,8 +5,10 @@ import { env } from './config/env.js';
 import { connectDb } from './config/db.js';
 import { closeRealtime, initRealtime } from './services/realtime.js';
 import { startScheduler } from './services/bookings.js';
+import { migrate } from './services/migrations.js';
 
 await connectDb();
+await migrate();
 const server = http.createServer(createApp());
 initRealtime(server);
 startScheduler();
